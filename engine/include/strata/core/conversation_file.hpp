@@ -241,6 +241,16 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
+// P4 (docs/PARKING_REWORK_PLAN.md): the longest prefix of a session file that a checkpoint at or below
+// `max_tokens` covers. The resume point is the deepest checkpoint with ids.size() <= max_tokens (the live
+// state when it fits): its running state becomes the image's live, the K/V parts are read truncated to the
+// pages below it, deeper checkpoints are dropped; the tail beyond is the caller's to re-prefill. A file whose
+// live state fits reads whole. Refuses staged (hybrid) conversations; a RAM refusal comes through
+// limits.admit so the caller can keep the entry for a later try instead of dropping it.
+bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, int64_t max_tokens,
+                              SavedConversation& image, size_t& bytes, std::string& error,
+                              const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
+
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
