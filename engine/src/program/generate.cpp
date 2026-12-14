@@ -1124,6 +1124,8 @@ struct Options {
     int loop_passes = 0;        ///< --loop-passes T (0: the window's default, 2)
 #endif
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
+    int64_t conversation_restore_mib = 0; // P4: cap for the SSD-tier restore read; 0 = the RAM gate decides, a capped
+                                          // read restores the longest prefix that fits and re-prefills the tail
     int conversation_cache_slots = 4;
     int conversation_cache_swap_block_mib = strata::core::conversation_cache_swap_default_block_mib;
     int64_t conversation_cache_min_free_mib = 2560;
@@ -1351,6 +1353,8 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
+                 "  --conversation-restore-mib N  --serve: cap the SSD-tier restore read (0 = the RAM gate decides); a conversation\n"
+                 "                               over the cap is restored as the longest prefix that fits, the tail is re-prefilled\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-swap-block-mib N  --serve: host K/V exchange block, 0..256 MiB (default 0: off)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
@@ -4308,7 +4312,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
-                 a == "--conversation-cache-rewind-keep" ||
+                 a == "--conversation-restore-mib" || a == "--conversation-cache-rewind-keep" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
@@ -4321,6 +4325,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            else if (a == "--conversation-restore-mib") o.conversation_restore_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
@@ -21532,6 +21537,7 @@ int main(int argc, char** argv) {
                     strata::core::SavedConversation image;
                     std::string why;
                     bool ram_refused = false;   // (the transient case: the host was too tight, the entry is still fine on the disk)
+                    bool prefix_done = false;   // (P4: a prefix was restored, the log below belongs to the whole read)
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
@@ -21545,28 +21551,70 @@ int main(int argc, char** argv) {
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                        const bool limits_ok = strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why);
+                        // P4 (docs/PARKING_REWORK_PLAN.md): read the longest prefix a checkpoint covers that the same
+                        // gate admits; the entry stays on the SSD for a later whole read.  The tail beyond the prefix
+                        // is re-prefilled - proportional to the tail, not the whole prompt.
+                        const auto try_prefix = [&](int64_t cap) -> bool {
+                            strata::core::SavedConversation pre;
+                            std::string perr;
+                            size_t pb = 0;
+                            const auto t1 = Clock::now();
+                            while (cap >= 4096) {
+                                if (strata::core::session_file_read_prefix(sp_entry->file.string(), *spill_id, cap, pre, pb, perr, limits)) break;
+                                cap = cap * 3 / 4;   // (the linear estimate was off; a shorter prefix may fit)
+                                pre = {};
+                            }
+                            if (pre.live.ids.empty()) return false;
+                            image = std::move(pre);
                             from_ssd = true;
-                        else if (!ram_refused)
+                            prefix_done = true;
+                            std::lock_guard<std::mutex> lk(spill_cost_mu);
+                            spill_cost.saw_read(pb, std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+                            std::fprintf(stderr, "strata serve: conversation cache: restored a prefix of %zu of %zu tokens "
+                                                 "from the SSD tier in %.1f ms; the tail is re-prefilled; the entry "
+                                                 "stays for a later whole read\n",
+                                         image.live.ids.size(), sp_tokens,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+                            return true;
+                        };
+                        // the operator's cap: an entry over it goes to the prefix path even when RAM would admit the whole
+                        if (limits_ok && o.conversation_restore_mib > 0 &&
+                            sp_entry->bytes > ((uint64_t) o.conversation_restore_mib << 20))
+                            try_prefix((int64_t) ((uint64_t) o.conversation_restore_mib << 20) * (int64_t) sp_entry->live.ids.size() /
+                                       (int64_t) std::max<uint64_t>(sp_entry->bytes, 1));
+                        if (!from_ssd && limits_ok && spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                            from_ssd = true;
+                        else if (!from_ssd && !ram_refused)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                        else
-                            // (a momentary RAM shortage is not a broken entry: keeping it means the next switch reads it
-                            // back once memory is free again, instead of re-prefilling the whole prompt forever)
-                            std::fprintf(stderr, "strata serve: conversation cache: keeping the SSD entry (%s); "
-                                                 "it stays for the next switch\n", why.c_str());
+                        else if (!from_ssd) {
+                            // the RAM gate refused the whole image: read the longest prefix the gate admits
+                            int64_t cap = -1;
+                            if (const auto mem = strata::core::sample_host_memory()) {
+                                const uint64_t fit = mem->available > floor ? mem->available - floor : 0;
+                                cap = (int64_t) (fit * (uint64_t) sp_entry->live.ids.size() /
+                                                 (uint64_t) std::max<uint64_t>(sp_entry->bytes, 1));
+                            }
+                            if (cap < 0 || !try_prefix(cap))
+                                // (a momentary RAM shortage is not a broken entry: keeping it means the next switch reads it
+                                // back once memory is free again, instead of re-prefilling the whole prompt forever)
+                                std::fprintf(stderr, "strata serve: conversation cache: keeping the SSD entry (%s); "
+                                                     "it stays for the next switch\n", why.c_str());
+                        }
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
                         spill.drop_serial(sp.serial);
                     }
                     if (from_ssd) {
-                        std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
-                                     spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                        if (!prefix_done) {
+                            std::lock_guard<std::mutex> lk(spill_cost_mu);
+                            spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                            std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
+                                                 "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
+                                         spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                        }
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
