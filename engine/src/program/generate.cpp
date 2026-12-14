@@ -15358,6 +15358,13 @@ int main(int argc, char** argv) {
         auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
             return spill_ready(img, why) && spill_write(img, why) != 0;
         };
+        // P1 (docs/PARKING_REWORK_PLAN.md): whether a park the RAM gates refuse may still land on the SSD tier.
+        // The cost rule is the tier's own (SpillCost::worth); the stage check mirrors spill_ready's.
+        auto spill_worth = [&](size_t tokens, uint64_t bytes) -> bool {
+            if (!spill.enabled() || !stages.empty()) return false;
+            std::lock_guard<std::mutex> lk(spill_cost_mu);
+            return spill_cost.worth((int64_t) tokens, bytes);
+        };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
@@ -15590,10 +15597,19 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // P1: a park the RAM budget refuses is not lost when the SSD tier is on and the cost rule pays: it is
+            // captured anyway and written out (force_ssd), so the next turn reads back from the SSD (seconds)
+            // instead of re-prefilling the whole prompt (minutes).
+            bool force_ssd = false;
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
-                             estimate >> 20);
-                return true;
+                if (!spill_worth(src.ids.size(), estimate)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                                 estimate >> 20);
+                    return true;
+                }
+                force_ssd = true;
+                std::fprintf(stderr, "strata serve: conversation cache: RAM budget short for a %zu MiB snapshot; "
+                                     "capturing it for the SSD tier\n", estimate >> 20);
             }
             const auto t0 = Clock::now();
             try {
@@ -15656,13 +15672,19 @@ int main(int argc, char** argv) {
                         cannot_help_note = note;
                     }
                 }
-                if (!fits) {
+                if (!fits && !spill_worth(src.ids.size(), estimate)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                  cannot_help_note.c_str());
                     return true;
+                }
+                if (!fits) {
+                    force_ssd = true;
+                    std::fprintf(stderr, "strata serve: conversation cache: physical RAM admission short (need %zu MiB "
+                                         "plus %lld MiB floor, %s); capturing for the SSD tier\n",
+                                 additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str());
                 }
                 if (evicted)
                     std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
@@ -15718,10 +15740,12 @@ int main(int argc, char** argv) {
                     pools_budget.shrink((size_t) -1);
                     mem_after = strata::core::sample_host_memory();
                 }
-                if (!strata::core::conversation_memory_admit(
+                if (force_ssd || !strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
-                    // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c)
-                    if (spill_put(image, "the RAM floor after the capture")) return true;
+                    // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c;
+                    // P1: force_ssd brings the parks the RAM gates refused here too, so they land on the SSD)
+                    if (spill_put(image, force_ssd ? "the RAM gates refused; on the SSD tier"
+                                                   : "the RAM floor after the capture")) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
@@ -21809,13 +21833,16 @@ int main(int argc, char** argv) {
                     borrow = false;
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
                         incoming.emplace(conversations.take(at));
-                    if (!park_current(incoming ? incoming->bytes() : 0)) {
+                    // P2: the taken image's buffers become the restored session's - it is not a second resident the
+                    // budget must hold beside the outgoing park (docs/PARKING_REWORK_PLAN.md); the physical gate
+                    // reads MemAvailable, which already counts them.
+                    if (!park_current(0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
-                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
+                       !swapped_parked && !park_current(0)) {   // P2: held=0, the incoming image is not a second resident
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
