@@ -200,3 +200,34 @@ the SSD entry survives instead of being dropped.
 2. **P3** — single-large-slot policy; RAM peak bounded, no synchronous stalls.
 3. **P4** — streamed partial restore; the largest piece, needs the CUDA build
    and GPU validation.
+
+## Live results (2026-12-14, engine 0.1.79.1 = P1+P2)
+
+Production profile launch-gsq-iq3_xxs-256k: max-context 229376, cache-mib 2048,
+spill-mib 32768 + persist. A-B-C switching at ~220k tokens (snapshot ~3125 MiB,
+above the 2048 MiB RAM budget, so every park goes through the new force_ssd path).
+
+| step | wall | prompt_n | reused |
+|---|---|---|---|
+| A1 full prefill | 126.4 s | 217860 | 0 |
+| B1 full prefill (parks A) | 128.7 s | 217627 | 0 |
+| A2 restore from SSD | **4.1 s** | 5 | **217855** |
+| B2 restore from SSD | **3.6 s** | 5 | **217622** |
+| C1 full prefill (parks B) | 132.2 s | 218011 | 0 |
+| A3 restore after C | 15.5 s | 5 | 217855 |
+| B3 restore after C | 17.7 s | 5 | 217622 |
+
+- Every park logged `RAM budget short ... capturing it for the SSD tier` then
+  `spilled ... (the RAM gates refused; on the SSD tier)`; zero bare `skip parking`
+  for the big snapshots. Restores read back `reused ~= prompt_n` (5-token chat
+  template suffix is the only diff): no re-prefill.
+- SSD read-back 1.4-2.4 s; spill writes 1.3 s when the disk was idle, but
+  13.3-14.4 s when the outgoing conversation's park had to wait for the writer
+  queue - that blocking wait is what makes A3/B3 slower than A2/B2, and it is the
+  P3 target (async flush / one big slot).
+- MTP (spec 3) and vision unaffected; decode ~70 tok/s throughout; no errors in
+  the engine log. Spill tier lives on the NVMe (/mnt/strata/conversation-spill),
+  9.2 GiB used of the 32 GiB cap, 60 GiB free on the volume.
+
+Speedup for a switched-away long conversation: ~30x (4.1 s vs 126.4 s), worst
+observed case ~8x (15.5 s). Before the patch these restores were full re-prefills.
