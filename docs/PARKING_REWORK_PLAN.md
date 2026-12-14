@@ -1,0 +1,202 @@
+# Conversation-cache parking rework plan
+
+Status: proposal. Fork: `xxade/Strata` (parent `Niko1221/Strata`), working clone on
+10.0.1.5 at `/home/ubuntu/strata-fork`, engine 0.1.79 / Control 0.1.80 as the base.
+
+Measured on the target box (RTX 3060 12 GiB, ~16 GiB host RAM, GSQ-RCO IQ3_XXS,
+`--max-context 229376`/`262144`, KV int8, floor 128 MiB): A-B-C cycling of
+220–250k-token conversations re-prefills every switch (~130–150 s per switch),
+even though the snapshot is only ~3.3–3.6 GiB and an SSD round trip of that size
+is 1–3 s. The parking logic throws the whole prompt read away instead of falling
+back to the SSD tier or waiting for RAM to come back.
+
+## 1. How the current mechanism works (code map)
+
+Park path — `engine/src/program/generate.cpp`, `park_source()` (~15460–15770):
+
+1. Minimum-tokens gate (15473). Short conversations are never parked.
+2. `drop_superseded` in RAM tier and SSD tier (~15484–15505).
+3. `conversation_snapshot_bytes()` estimate (~15560–15585).
+4. **RAM-budget gate**: `conversations.make_room(estimate, held)`
+   (`engine/include/strata/core/conversation_cache.hpp:501`). Refuses when
+   `incoming > budget_ - held`, or when pinned/guarded entries block the budget.
+   On refusal: `skip parking (snapshot %zu MiB exceeds available budget)`
+   (15594) — **no SSD fallback, the snapshot is never captured**.
+5. **Physical-RAM gate**: `conversation_memory_admit(MemAvailable, additional,
+   floor)` (15618, `engine/include/strata/core/conversation_memory.hpp:143`).
+   Recovery order: shrink park pools → `release_free_heap()` → `evict_for_ram()`
+   (15633) which evicts oldest parked entries, each followed by a **synchronous**
+   `spill_writer->wait_idle()`. On refusal: `skip parking (physical RAM admission;
+   ...)` (15660) — again **no SSD fallback**.
+6. Capture: `conversation_snapshot_save()` allocates the full image in RAM (~15700).
+7. Post-capture floor check (15721). **Only here** does an SSD fallback exist:
+   `spill_put(image, "the RAM floor after the capture")` writes the captured image
+   to the SSD tier and frees it (15723).
+8. `conversations.put()` — RAM tier admission done.
+
+Restore path — `generate.cpp` (~21440–21520):
+
+- RAM tier: `conversations.best()/take()` — 0.3 s for a 250k snapshot.
+- SSD tier: `spill.best()` → `spill.take_serial()` reads the **whole** image into
+  RAM, gated by `conversation_memory_admit(..., floor)` (21502). On refusal:
+  `spill.drop_serial()` → **full re-prefill**. All-or-nothing: no partial prefix
+  restore, no overlap of the SSD read with prefill compute.
+
+Swap accounting — `generate.cpp:21812, 21818`:
+
+```cpp
+park_current(incoming ? incoming->bytes() : 0)
+```
+
+The image being restored (`incoming`, taken from the cache) is counted as `held`
+against the RAM budget **while the outgoing conversation is parked**. The budget
+must therefore hold *both* the taken image and the new snapshot at once — the
+"double KV cache" problem. With `--conversation-cache-mib 4096` and two 3.5 GiB
+snapshots, `make_room(3566 MiB, held=3562 MiB)` can never pass:
+`incoming > budget_ - held` → skip → the outgoing conversation is lost → its next
+turn re-prefills from token 0.
+
+Cost rule for the SSD tier already exists and already says "yes" for these sizes:
+`SpillCost::worth()` (`conversation_spill.hpp:160`): re-reading 250k tokens
+(~150 s at 1700 tok/s) vs a 3.5 GiB SSD round trip (~2–4 s). The rule is only
+consulted on paths 7, never on paths 4/5.
+
+## 2. Root causes
+
+1. **Budget double-counting** — `held` (a taken image whose buffers become the
+   live session's buffers) is charged against the budget for the outgoing park.
+2. **Budget refusal is treated as total refusal** — no fallback to the SSD tier
+   even though the tier is enabled and the cost rule pays.
+3. **Physical-RAM refusal discards the capture** without trying `spill_put`.
+4. **SSD read is all-or-nothing** — a few hundred MiB short of RAM drops the
+   entry and re-prefills everything.
+5. **Synchronous eviction** — `wait_idle()` inside `evict_for_ram` stalls the
+   request instead of overlapping the write with the capture.
+
+## 3. Goal
+
+- A conversation that was parked **once** never re-prefills while its SSD entry
+  exists. Worst case per switch = SSD round trip (1–3 s), not 150 s.
+- Peak RAM for the cache = **one** snapshot + the active session's KV, never two.
+- SSD reads overlap prefill compute; eviction writes overlap capture.
+
+## 4. Changes
+
+### P1 — "Park it somewhere": budget/RAM refusal falls back to the SSD tier
+
+Smallest change, biggest win. In `park_source()`, when `make_room()` or the
+physical-RAM gate refuses **and** `spill.enabled()` **and** `spill_cost.worth()`:
+
+- capture the snapshot anyway (the temporary spike is exactly what path 7 already
+  does today — the post-capture floor check permits capture-then-spill), then
+  `spill_put(image, "RAM budget short")` and return true;
+- if even the capture does not fit (`MemAvailable < estimate + floor`), skip as
+  today, but log the SSD-tier alternative that was considered.
+
+New log line: `parked %zu tokens to the SSD tier (%s); on SSD %zu, %llu MiB`.
+Counter: `strata:conversation_cache_ssd_parks_total` (Control parses it in
+`serve/server.py` ConvCacheLog).
+
+Effect on A-B-C at 252k: every conversation lands on SSD at worst; every restore
+is a 1–3 s SSD read instead of a 150 s re-prefill. A-B-C "works" on day one,
+before any of the other phases.
+
+### P2 — Fix the `held` double-count
+
+In the non-exchange park paths (21812/21818) the taken image's buffers **become**
+the restored session's buffers — they are not extra RAM. Pass `held = 0` there,
+or charge `held` only in the exchange window where the image genuinely is
+duplicated (`ConversationSwap::swapped`, 21770–21790, which uses `can_fit` +
+`put_exchanged` and is already accounted). Verify buffer lifetimes in
+`conversation_copy.hpp` / the swap code first; keep `held > 0` only where the
+bytes are truly resident twice.
+
+Effect: restoring A and parking B needs one snapshot's worth of budget, not two.
+With `--conversation-cache-mib 4096` a single 3.5 GiB snapshot fits; A-B-C stays
+in the RAM tier entirely.
+
+### P3 — Evict-first, single large slot
+
+- New policy knob `--conversation-cache-large-mib` (default: `budget/2`):
+  an entry larger than the knob never stays in the RAM tier when a second large
+  conversation is live — it is handed to `BackgroundWriter` (already exists,
+  `conversation_spill.hpp:707`) **before** the new snapshot is captured, so the
+  RAM peak stays at one large snapshot. This is the user-visible "wait for the
+  old dialogue to unload, then load the new one" semantics, without a full stall:
+  the write is async, the capture waits only on `MemAvailable`, not on the writer.
+- Make `evict_for_ram()`'s per-victim `wait_idle()` wait only for victims whose
+  memory is needed *now*; victims already queued stay async.
+
+### P4 — Partial / streamed SSD restore
+
+When the SSD read's RAM admission fails (21502), do not `drop_serial`:
+
+1. Compute the largest restorable prefix: `k = MemAvailable - floor - session
+   overhead`, truncated down to the deepest checkpoint boundary ≤ `k` (snapshots
+   store a checkpoint grid — `conversation_snapshot.hpp`).
+2. Restore `[0, k)` from SSD; prefill `[k, n)` — the engine already reads from a
+   checkpoint (`rd_from`, turn-checkpoint path at 21300+), so this reuses the
+   existing partial-read machinery.
+3. Overlap: read the next SSD chunk on a background thread (sequential file,
+   `pread` + double buffer) while the GPU prefills the current chunk. The read is
+   ~2–4 GB/s on NVMe; prefill of the tail is ~1700 tok/s ≈ 22 MB/s of KV — the
+   overlap hides the whole I/O.
+
+Effect: even in the worst RAM moment, a switch costs the tail prefill only, and
+the SSD entry survives instead of being dropped.
+
+### P5 — Observability and tests
+
+- Engine unit tests (`engine/src/core/conversation_cache_test.cpp`,
+  `conversation_spill_test.cpp`, `conversation_memory_test.cpp`):
+  `make_room` with `held`; park-source fallback when budget refuses; partial
+  restore truncation at checkpoint boundaries.
+- `terminal/tools/park_skip_test.py` updated: a budget refusal with the SSD tier
+  on must produce an SSD park, not a skip.
+- Control side (`serve/server.py`): parse the new SSD-park line; Monitor shows
+  `on SSD` count next to `parked`.
+
+## 5. Build and test loop on 10.0.1.5
+
+- Fork clone: `/home/ubuntu/strata-fork` (`xxade/Strata`, shallow).
+- **Fast loop (no GPU, no model)**: `cmake --preset cpu-check` in `engine/`
+  builds the conversation-cache and park-pool tests (cmake 4.2.3 + ninja are
+  installed on the host). `ctest` runs them. This is the iteration loop for
+  P1/P2/P3 — all of them live in host-RAM code paths.
+- **Full engine**: `VARIANT=cuda13 SHAPE=q4_lite tools/packaging/build_cuda_linux.sh`
+  needs CUDA toolkit 13 on PATH (`nvcc`) and a python venv with
+  `requirements-build.txt`; RTX 3060 is sm_86, covered by the default arch list
+  `75;86;89;120`. Install the toolkit when P4 lands (kernel-adjacent changes
+  need the GPU build).
+- **Deploy**: package via `tools/packaging/package_engine.py`, install with
+  `strata components install-file`, or swap the binary under
+  `/home/ubuntu/.local/share/strata/components/shapes/q4_lite/engine/0.1.79-linux-x86_64-cuda-cuda13/`
+  (backup first) and restart profile `launch-gsq-iq3_xxs-256k`.
+- **Acceptance**: `/tmp/ctx256.py` A-B-C at ~252k: every restore wall ≤ 5 s,
+  `reused ≈ prompt_n`, and no `skip parking` line without an SSD fallback note.
+
+## 6. Risks and mitigation
+
+- **P1 capture spike**: capturing 3.5 GiB when `MemAvailable` is already below
+  it can OOM. Mitigate: check `MemAvailable ≥ estimate + floor` before capture;
+  if not, fall to P3's async-flush-then-capture, and only skip when even that
+  fails. `bad_alloc` is already caught (15745) — keep that as the last resort.
+- **P2 semantics**: `held` exists for the exchange window; removing it everywhere
+  would under-count. Change only the two non-exchange call sites and add a unit
+  test that pins the accounting.
+- **P4 truncation**: restoring a KV prefix that does not end at a checkpoint
+  boundary produces wrong logits. Truncate only at grid checkpoints; run
+  `conversation_validation_test` and the parity tools
+  (`terminal/tools/conversation_cache_parity.py`, `conversation_restore_speed.py`).
+- **Upstream shape**: keep each change behind an env/CLI flag
+  (`STRATA_PARK_SSD_FALLBACK`, `--conversation-cache-large-mib`) with today's
+  behavior as default, so the fork stays mergeable and the changes are PR-able.
+
+## 7. Rollout order
+
+1. **P1 + P2** — one engine-only change + unit tests. Immediate: A-B-C stops
+   re-prefilling on this box (SSD round trip instead of 150 s prefill), and the
+   RAM tier alone can hold the swap at 224k.
+2. **P3** — single-large-slot policy; RAM peak bounded, no synchronous stalls.
+3. **P4** — streamed partial restore; the largest piece, needs the CUDA build
+   and GPU validation.
