@@ -21531,14 +21531,16 @@ int main(int argc, char** argv) {
                     const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
                     std::string why;
+                    bool ram_refused = false;   // (the transient case: the host was too tight, the entry is still fine on the disk)
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
+                        limits.admit = [floor, &o, &ram_refused](uint64_t need, std::string& w) {
                             const auto mem = strata::core::sample_host_memory();
                             if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
                                                                         need, floor)) return true;
+                            ram_refused = true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
@@ -21547,8 +21549,13 @@ int main(int argc, char** argv) {
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
                             spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
-                        else
+                        else if (!ram_refused)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        else
+                            // (a momentary RAM shortage is not a broken entry: keeping it means the next switch reads it
+                            // back once memory is free again, instead of re-prefilling the whole prompt forever)
+                            std::fprintf(stderr, "strata serve: conversation cache: keeping the SSD entry (%s); "
+                                                 "it stays for the next switch\n", why.c_str());
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
                         spill.drop_serial(sp.serial);
