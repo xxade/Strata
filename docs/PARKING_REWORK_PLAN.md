@@ -231,3 +231,39 @@ above the 2048 MiB RAM budget, so every park goes through the new force_ssd path
 
 Speedup for a switched-away long conversation: ~30x (4.1 s vs 126.4 s), worst
 observed case ~8x (15.5 s). Before the patch these restores were full re-prefills.
+
+## P3 live results (2026-12-14, engine 0.1.79.1 + P3)
+
+P3: a park the RAM gates refused goes to the BackgroundWriter, so the request does not
+wait for the SSD write. Verified on the same profile, cold conversations (fresh seeds),
+~220k tokens each:
+
+| step | wall | prompt_n | reused | what happened |
+|---|---|---|---|---|
+| A1 full prefill | 126.5 s | 217792 | 0 | cold prefill at ~1722 tok/s |
+| B1 full prefill | 126.9 s | 217612 | 0 | A parked: `queued ... for the SSD tier; the request does not wait for the disk` |
+| A2 restore | **1.0 s** | 5 | 217787 | A's write finished during B1's prefill; taken back from the writer, no disk read |
+| B2 restore | 22.2 s | 5 | 217607 | B restored while its own write was still in flight: the one honest wait (the write, ~20 s on a contended disk) |
+| C1 full prefill | 126.7 s | 217611 | 0 | B parked async again |
+| A3 restore | **0.9 s** | 5 | 217787 | taken back from the writer |
+| B3 restore | 3.8 s | 5 | 217607 | SSD read-back ~2.4 s |
+
+- The async path is visible in the log: `queued N tokens for the SSD tier ...; the request
+  does not wait for the disk` (7x), `spilled ... (parked, written in the background)` (7x),
+  `took N tokens back from the SSD writer, still in RAM` (3x).
+- The remaining slow case (B2, 22.2 s) is a conversation asked back while its own background
+  write has not finished: the RAM copy is the only complete one, so the restore waits for the
+  write. In real use (a person typing the next message) the write is long done; the test hits
+  it by sending requests back to back.
+- Warm run (same seeds as the P1+P2 run): every switch restored in 2.0-8.7 s because the three
+  conversations survived the engine restart - `3 conversations adopted from the last run,
+  9376 MiB` - the SSD tier's persist works across restarts.
+- Monitor (Control 0.1.80, patched): the Conversation cache card now shows the SSD tier -
+  `SSD tier: 6 on disk, 18.3 of 32.0 GB`, `Last disk write: 217,792 tokens in 23.1 s`,
+  `Last disk read: 217,612 tokens back in 2.4 s`, and `Parked / restored: 2 / 11 · 13 to SSD`.
+  The server parses the engine's SSD-tier lines (spilled / read back / queued / taken back /
+  refused / failed); serve/test_conv_cache_ssd_log.py covers them (18 tests green).
+
+Speedup vs the pre-patch world (restore = full re-prefill, ~126 s): typical 0.9-4 s (~30-120x),
+worst observed 22.2 s (~6x). P4 (streamed partial restore) would only help the B2-shaped case
+and the read side; the write side is now off the request path.
