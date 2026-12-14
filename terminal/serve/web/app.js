@@ -435,12 +435,16 @@ function renderConvCache(c) {
   facts($("cc-facts"), [
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
+    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}${c.ssd_writes ? ` · ${fmt(c.ssd_writes)} to SSD` : ""}` : null],
     ["Last switch", c.enabled ? event : null],
+    ["SSD tier", c.ssd_on ? `${fmt(c.ssd_count || 0)} on disk, ${gb((c.ssd_mib || 0) * 1048576)}${c.ssd_cap_mib ? ` of ${gb(c.ssd_cap_mib * 1048576)} GB` : ""}` : null],
+    ["Last disk write", c.last_ssd_write ? `${fmt(c.last_ssd_write.tokens)} tokens in ${(c.last_ssd_write.ms / 1000).toFixed(1)} s, ${since(c.last_ssd_write.at)}` : null],
+    ["Last disk read", c.last_ssd_read ? `${fmt(c.last_ssd_read.tokens)} tokens back in ${(c.last_ssd_read.ms / 1000).toFixed(1)} s, ${since(c.last_ssd_read.at)}` : null],
   ]);
-  $("cc-note").textContent = c.enabled
+  $("cc-note").textContent = (c.enabled
     ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).")
+    + (c.ssd_on ? " A conversation too big for the RAM budget is written to the SSD tier instead of being dropped, and comes back in seconds." : "");
 }
 
 function renderTotals(t) {

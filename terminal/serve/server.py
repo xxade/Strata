@@ -687,6 +687,20 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
+    # The SSD tier (parking rework P1/P3): what the engine writes out when the RAM gates refuse a park ("spilled ...
+    # to the SSD tier"), reads back ("read ... back from the SSD tier"), queues to its background writer (P3: "queued ...
+    # for the SSD tier"), takes back while the writer still holds it, fails to write, and the tier's own start / stop line.
+    SSD_ON = re.compile(r"conversation cache: SSD tier in .+?, up to (\d+) MiB")
+    SSD_OFF = re.compile(r"conversation cache: no SSD tier: ")
+    SSD_WRITE = re.compile(r"conversation cache: spilled (\d+) tokens to the SSD tier \((.*)\) in ([\d.]+) ms; "
+                           r"on SSD (\d+), (\d+) MiB")
+    SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier in ([\d.]+) ms "
+                          r"\(this prompt starts with (\d+) of them\); on SSD (\d+), (\d+) MiB")
+    SSD_QUEUE = re.compile(r"conversation cache: queued (\d+) tokens for the SSD tier \((.*)\); "
+                           r"the request does not wait for the disk")
+    SSD_FORCED = re.compile(r"conversation cache: (?:RAM budget short|physical RAM admission short)")
+    SSD_TAKEN = re.compile(r"conversation cache: took (\d+) tokens back from the SSD writer")
+    SSD_FAILED = re.compile(r"conversation cache: could not spill (\d+) tokens")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
@@ -707,7 +721,10 @@ class ConvCacheLog:
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
-                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0,
+                      "ssd_on": False, "ssd_cap_mib": 0, "ssd_count": 0, "ssd_mib": 0.0, "ssd_writes": 0, "ssd_reads": 0,
+                      "ssd_queued": 0, "ssd_forced": 0, "ssd_taken": 0, "ssd_failed": 0,
+                      "last_ssd_write": None, "last_ssd_read": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -791,6 +808,45 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                continue
+            m = self.SSD_ON.search(line)
+            if m:
+                st = self.state
+                st["ssd_on"], st["ssd_cap_mib"] = True, int(m.group(1))
+                continue
+            if self.SSD_OFF.search(line):
+                self.state["ssd_on"] = False
+                continue
+            m = self.SSD_WRITE.search(line)
+            if m:
+                st = self.state
+                st["ssd_writes"] += 1
+                st["ssd_count"], st["ssd_mib"] = int(m.group(4)), int(m.group(5))
+                st["last_ssd_write"] = {"tokens": int(m.group(1)), "why": m.group(2),
+                                        "ms": float(m.group(3)), "at": now}
+                continue
+            m = self.SSD_READ.search(line)
+            if m:
+                st = self.state
+                st["ssd_reads"] += 1
+                st["ssd_count"], st["ssd_mib"] = int(m.group(4)), int(m.group(5))
+                st["last_ssd_read"] = {"tokens": int(m.group(1)), "ms": float(m.group(2)),
+                                       "reused": int(m.group(3)), "at": now}
+                continue
+            m = self.SSD_QUEUE.search(line)
+            if m:
+                self.state["ssd_queued"] += 1
+                continue
+            m = self.SSD_TAKEN.search(line)
+            if m:
+                self.state["ssd_taken"] += 1
+                continue
+            if self.SSD_FORCED.search(line):
+                self.state["ssd_forced"] += 1
+                continue
+            m = self.SSD_FAILED.search(line)
+            if m:
+                self.state["ssd_failed"] += 1
                 continue
             m = self.EVENT.search(line)
             if m:
