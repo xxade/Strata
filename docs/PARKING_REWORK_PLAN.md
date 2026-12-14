@@ -267,3 +267,79 @@ wait for the SSD write. Verified on the same profile, cold conversations (fresh 
 Speedup vs the pre-patch world (restore = full re-prefill, ~126 s): typical 0.9-4 s (~30-120x),
 worst observed 22.2 s (~6x). P4 (streamed partial restore) would only help the B2-shaped case
 and the read side; the write side is now off the request path.
+
+## P4 plan — streamed / partial restore (prefix restore + tail re-prefill)
+
+### What it is
+
+Today the SSD tier is all-or-nothing: `spill.take_serial` reads the WHOLE entry (3.1 GiB at
+220k) into RAM under the `limits.admit` preflight; if the host cannot admit it (or the read
+fails), the entry is `drop_serial`ed and the request re-prefills the whole prompt (~126 s).
+Partial restore means: read and place the LONGEST PREFIX of the snapshot that the RAM gate
+admits (or that survives a read error), resume the session at that prefix, and re-prefill only
+the missing TAIL (cost proportional to the tail, ~1720 tok/s here). Streaming part: the read
+walks the payload part by part (the file's own layout) instead of materializing the whole
+image first, so peak RAM is bounded by what is placed, not by the file size.
+
+### Why the format already allows it (no v2 needed for the main win)
+
+- The payload is row-structured per K/V layer, five parts each (k, v, k_scale, v_scale, pooled;
+  `SessionKvSource`, conversation_file.hpp:180); a prefix of N tokens is the first N rows of
+  every part -> plain truncated `pread` (`RawFile::read_at`, conversation_file.cpp:409).
+- `SessionReadLimits` already bounds every part per layer (`max_kv_bytes`) and the token counts
+  (`max_tokens`); today those bounds REFUSE an oversized file - the prefix read reuses them as
+  "truncate instead of refuse".
+- The resume machinery exists: the restored image goes through the same prefix-match logic
+  (`conversation_image_prefix`, "this prompt starts with N of them") and the session resumes at
+  N, re-prefilling the rest like any continuation. Checkpoints deeper than N are dropped from
+  the partial image (they are resume points the tail re-prefill rebuilds).
+- Whole reads of v1 files stay as they are; P4 only adds a path, never breaks adoption.
+
+### Phases
+
+**P4a - prefix read (CPU, testable without GPU).**
+`session_file_read_prefix(path, id, max_tokens, limits, image, error)` in
+conversation_file.{hpp,cpp}: parse header+directory, then read each part truncated to the rows
+covering max_tokens; build the SavedConversation with live state and checkpoints <= max_tokens.
+Unit tests in conversation_file_test / conversation_spill_test: prefix(N) == read-whole then
+truncate, for N across part boundaries; a truncated file's checksums/limits behave.
+
+**P4b - the restore path (generate.cpp ~21520-21560).**
+Before `take_serial`: solve for the largest N the admit gate allows (bytes(N) is linear in N:
+one admission check, then read). Call `read_prefix`; on success the image covers N tokens and the
+existing flow continues (prefix match, resume, tail re-prefill). On read failure at part k: keep
+the parts below k (their coverage), re-prefill the rest. Log:
+`restored prefix N of M tokens (RAM admitted X MiB of Y), re-prefilling T`. New CLI knob
+`--conversation-restore-mib` (0 = whole, as today) so the partial path is operator-settable and
+testable.
+
+**P4c - streaming placement (optional, peak-RAM win).**
+Place each part into the KV pool as it arrives instead of after the whole read; needs the pool's
+incremental-block API (the "KV streaming" reader already feeds blocks incrementally). Deferred:
+the truncated read of P4a already removes the whole-image peak in the tight-RAM case.
+
+**P4d - GPU validation.**
+Full CUDA build; A-B-C at 220k with `--conversation-restore-mib` set below the snapshot:
+greedy (temperature=0) outputs of partial vs whole restore must be IDENTICAL token for token;
+wall time = read (1-2 s) + tail re-prefill (proportional). Also the failure-injection test:
+truncate the file mid-part, expect prefix restore + tail re-prefill, no crash, no drop.
+
+### Expected numbers
+
+- Host RAM tight (the 31 GiB box with the engine resident): today 126 s re-prefill; with P4,
+  e.g. 90% admitted -> ~13 s tail, 60% admitted -> ~51 s tail. Strictly better than 126 s.
+- Normal case (whole entry admitted): unchanged - P4 only kicks in when the whole read is
+  refused or fails.
+- The B2-shaped case (restore while its own write is in flight) is NOT P4's: that wait is the
+  write side, already off the request path since P3; a restore cannot avoid waiting for the only
+  complete copy.
+
+### Risks
+
+- generate.cpp is the 20k-line program file; the change is confined to the SSD restore branch
+  and reuses the resume/prefix-match logic rather than inventing session surgery.
+- max_context and the RAM gates must still bound the tail re-prefill (it is the normal prefill
+  path, so they do).
+- Old v1 entries: readable whole (today) and prefix (P4a) - same layout, no migration.
+- Rollback: the knob defaults to whole-restore; deleting the knob returns exactly today's code
+  path.
