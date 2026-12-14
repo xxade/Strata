@@ -65,6 +65,14 @@ class SsdTierLog(unittest.TestCase):
         st = self.poll_lines(FORCED, QUEUE, TAKEN, FAILED)
         self.assertEqual((st["ssd_forced"], st["ssd_queued"], st["ssd_taken"], st["ssd_failed"]), (1, 1, 1, 1))
 
+    def test_the_adopted_count_feeds_the_card(self):
+        ADOPT = ("strata serve: conversation cache: SSD tier in /mnt/strata/conversation-spill/fp-abc, up to 32768 MiB, "
+                 "kept across restarts: 6 conversations adopted from the last run, 18746 MiB\n")
+        st = self.poll_lines(ADOPT)
+        self.assertTrue(st["ssd_on"])
+        self.assertEqual(st["ssd_cap_mib"], 32768)
+        self.assertEqual((st["ssd_count"], st["ssd_mib"]), (6, 18746))
+
     def test_no_tier_line_turns_the_card_off(self):
         st = self.poll_lines(SSD_ON, NO_TIER)
         self.assertFalse(st["ssd_on"])

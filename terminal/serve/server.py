@@ -691,6 +691,7 @@ class ConvCacheLog:
     # to the SSD tier"), reads back ("read ... back from the SSD tier"), queues to its background writer (P3: "queued ...
     # for the SSD tier"), takes back while the writer still holds it, fails to write, and the tier's own start / stop line.
     SSD_ON = re.compile(r"conversation cache: SSD tier in .+?, up to (\d+) MiB")
+    SSD_ADOPT = re.compile(r"kept across restarts: (\d+) conversations adopted from the last run, (\d+) MiB")
     SSD_OFF = re.compile(r"conversation cache: no SSD tier: ")
     SSD_WRITE = re.compile(r"conversation cache: spilled (\d+) tokens to the SSD tier \((.*)\) in ([\d.]+) ms; "
                            r"on SSD (\d+), (\d+) MiB")
@@ -813,6 +814,8 @@ class ConvCacheLog:
             if m:
                 st = self.state
                 st["ssd_on"], st["ssd_cap_mib"] = True, int(m.group(1))
+                if (am := self.SSD_ADOPT.search(line)):
+                    st["ssd_count"], st["ssd_mib"] = int(am.group(1)), int(am.group(2))
                 continue
             if self.SSD_OFF.search(line):
                 self.state["ssd_on"] = False
