@@ -15371,7 +15371,7 @@ int main(int argc, char** argv) {
         // evictions wait for the writer, so the memory they free shows up in the reading.
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         if (spill.enabled()) {
-            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
+            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "parked, written in the background"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
@@ -15744,8 +15744,22 @@ int main(int argc, char** argv) {
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c;
                     // P1: force_ssd brings the parks the RAM gates refused here too, so they land on the SSD)
-                    if (spill_put(image, force_ssd ? "the RAM gates refused; on the SSD tier"
-                                                   : "the RAM floor after the capture")) return true;
+                    const char* ssd_why = force_ssd ? "the RAM gates refused; on the SSD tier"
+                                                    : "the RAM floor after the capture";
+                    // P3 (docs/PARKING_REWORK_PLAN.md): a park the RAM gates refused goes to the background writer: the
+                    // request goes on at once instead of waiting for the write (seconds to tens of seconds on a busy
+                    // disk), and the image stays in RAM - where the physical gate and the restore path both see it -
+                    // until the writer is done with it.  push() itself waits only when another park is already queued
+                    // behind a write in flight (bounded), so a quick A-B-C never blocks the request on the disk.  The
+                    // post-capture RAM-floor case keeps writing on this thread: its memory has to come back at once.
+                    if (force_ssd && spill_writer && spill_ready(image, ssd_why)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: queued %zu tokens for the SSD tier (%s); "
+                                             "the request does not wait for the disk\n",
+                                     image.live.ids.size(), ssd_why);
+                        spill_writer->push(std::move(image));
+                        return true;
+                    }
+                    if (spill_put(image, ssd_why)) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
