@@ -74,4 +74,81 @@
 - The monitor polls and parses new log lines; a stopped job's chip persists until the
   next event (its own line) — accepted as the between-requests view.
 - held_bytes could also appear on the RAM row ("parked + loader") — a detail for the
-  UI phase.
+  UI phase.# Monitor redesign — the user's direction, refined (branch idempotent-kv)
+
+The design below replaces options A/B/C above: two tier bars with category colours and
+an SSD dialog list with per-dialog states.  The legacy crutch displays come out.
+
+## 1. The tier bars (VRAM, RAM) — stacked, by category
+
+Two horizontal stacked bars (the existing tiers card, reworked):
+
+- **green — the active dialog's cache**: the KV the live conversation holds.
+  VRAM: the streamed KV window (n_slots pages x layers); RAM: the live dialog's host
+  copy (qsa_kv_host_bytes).
+- **blue — the cache**: parked conversations (the RAM tier's entries).  VRAM has no
+  parked conversations today, so the VRAM bar's blue is 0 (honest: nothing there).
+- **yellow — the queued preload**: the loader's jobs (ConversationLoader: a stopped or
+  in-flight load holding its parsed layers; queued[0]'s preload).  RAM only.
+- **grey — everything else** (VRAM bar): weights + expert cache; free space dimmed at
+  the bar's end.  The RAM bar shows the cache budget (--conversation-cache-mib):
+  green + blue + yellow within it.
+
+Data: the per-request tiers line grows the composition —
+`tiers: vram=... (kv=... live), ram=... (live=..., parked=..., loader=K jobs/H MiB), ssd=...`
+— all three numbers exist in the engine already (the KV window size, qsa_kv_host_bytes,
+ConversationLoader::held_bytes/jobs).
+
+## 2. The SSD card — the dialog list with states
+
+One row per known conversation (the existing convs rows, reworked):
+
+- id (conv=%08llx), tokens, size MiB.
+- **where it is, by share (по долям)** — a small proportional bar:
+  **green** = live in VRAM (the active dialog), **blue** = in RAM (parked or a loader
+  job's parsed layers), **grey** = on SSD.  A dialog with a stopped job shows its true
+  split: blue N of M bytes, grey M-N (the idempotent mode's signature state).
+- a chip for the live state: "preload stopped: 1.2/3.4 GiB — continues on the next
+  switch" (yellow), "loading…" while a load runs, "failed" (red) on a dropped entry.
+- sorted by recent activity (as today), top N rows.
+
+Data: the existing event lines (parked/restored/spilled/read/unloaded, conv=tag) give
+each dialog's state; the loader's stopped/failed lines give the split and the chip; the
+tiers line gives the counts.  No new endpoint.
+
+## 3. What comes out (the crutches)
+
+- the RAM-gate refusals counter ("refused … ram_floor/ram_no_progress/…") — the gate
+  is gone in idempotent mode;
+- the prefix-restore display ("restored a prefix of N of M tokens") — the crutch is gone;
+- the writer-queue displays ("queued N tokens for the SSD tier", "took N tokens back
+  from the SSD writer", "RAM budget short/physical RAM admission short") — the queue
+  and the forced-spill paths are legacy;
+- the Restoring/Unloading state badges — replaced by the dialog list's chips (a load's
+  state IS a job's state now);
+- the legacy-only server state fields (refused, ssd_queued, ssd_taken, ssd_forced,
+  prefix) — removed from ConvCacheLog when the legacy lines are removed.
+
+The legacy MODE keeps its own log lines until phase 5 (deleting the crutches); the
+monitor shows the idempotent view when the mode is idempotent and the legacy view is
+already being removed — one card, one story.  (If both modes must be watchable at once,
+the mode badge from the earlier plan stays; otherwise it goes.)
+
+## Phases
+
+1. Engine: the tiers line's composition (kv live / ram live+parked+loader) + the
+   "continuing conv=" line when a stopped load resumes (so the list sees the resume,
+   not only its completion).
+2. Server: the new state (tiers composition, jobs with progress, conv rows with the
+   where-split); remove the crutch fields/regexes; extend test_conv_cache_ssd_log.py.
+3. UI: the two stacked bars with the legend; the dialog list with the share bars and
+   chips; the crutch widgets out.
+4. Live check in both modes (legacy still shows its lines until phase 5).
+
+## Open points (asked, awaiting answers)
+
+- The VRAM bar: weights+expert as grey, or conversation-cache parts only?
+- The RAM bar: the cache budget (--conversation-cache-mib) as the bar's full width,
+  or the machine's RAM?
+- The dialog list: how many rows (today: 8)?
+- Keep a mode badge (legacy vs idempotent) or not?
