@@ -239,6 +239,13 @@ public:
         }
         return true;
     }
+    // move the read position (the resumable load continues a session file at a layer boundary)
+    bool seek(uint64_t pos) {
+        LARGE_INTEGER at{};
+        at.QuadPart = (LONGLONG) pos;
+        if (!SetFilePointerEx(h_, at, nullptr, FILE_BEGIN)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
+        return true;
+    }
     bool truncate(uint64_t n) {
         LARGE_INTEGER at{};
         at.QuadPart = (LONGLONG) n;
@@ -415,6 +422,12 @@ public:
             if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
             p += r; n -= (size_t) r; offset += (uint64_t) r;
         }
+        return true;
+    }
+    // move the read position (the resumable load continues a session file at a layer boundary).  An unaligned
+    // position on an O_DIRECT file is fine here: the next read falls back to buffered I/O, like read_at's.
+    bool seek(uint64_t pos) {
+        if (::lseek(fd_, (off_t) pos, SEEK_SET) < 0) { kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
         return true;
     }
     bool truncate(uint64_t n) {
@@ -606,6 +619,8 @@ public:
     }
     std::optional<Ticker> progress;
     uint64_t expected = 0;
+    // the resumable load: this source starts at `pos` (the raw file was seeked there); progress counts from it
+    void base(uint64_t pos) { total_ = pos; }
 private:
     bool fill() {
         at_ = have_ = 0;
@@ -727,6 +742,14 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    // the resumable load (session_file_load_resume): `record` is updated at every K/V layer boundary and at the
+    // meta end, so the call can stop there and continue later; `gate` (limits.admit_part) is asked each K/V part's
+    // bytes before its buffer is allocated - a false sets `gated` and stops the parse at the last complete layer.
+    // The whole read leaves all of them null/false.
+    SessionLoadState* record = nullptr;
+    std::function<bool(uint64_t layer_bytes, std::string& why)> gate;
+    bool gated = false;
+    uint64_t payload_total = 0;
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -773,6 +796,61 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
+// One K/V layer's seven scalars (the file's per-layer order: the scalars, then each buffer's count and bytes).
+bool get_kv_layer_head(In& in, ConversationKv& k) {
+    int64_t format = 0;
+    if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
+        !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
+    if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
+    k.format = (int) format;
+    return true;
+}
+// One part of a layer (k, v, k_scale, v_scale, pooled): its count, the resumable load's gate, then the buffer -
+// the file's own order (a count is followed by its bytes).  A refused part resets the layer: the load stops at
+// the last complete LAYER, and the next call redoes this one from its head.
+bool get_kv_part(In& in, ConversationBuffer& b, size_t part) {
+    uint64_t n = 0;
+    const uint64_t limit = in.kv_layer < in.limits.max_kv_bytes.size() ? in.limits.max_kv_bytes[in.kv_layer][part] : UINT64_MAX;
+    if (!in.count(n, 1, limit)) return false;
+    if (in.gate) {
+        std::string why;
+        if (!in.gate(n, why)) {
+            b = {};
+            in.gated = true;
+            in.kind = SessionError::memory;
+            if (in.error.empty())
+                in.error = why.empty() ? "session file: the load gate stopped the read" : "session file: " + why;
+            return false;
+        }
+    }
+    b = {};
+    b.resize((size_t) n);
+    return b.visit(0, b.size(), [&](uint8_t* dst, size_t c, size_t) { return in.raw(dst, c); });
+}
+// The five buffers of a layer whose head was just read, in the file's order.
+bool get_kv_layer_body(In& in, ConversationKv& k) {
+    return get_kv_part(in, k.k, 0) && get_kv_part(in, k.v, 1) && get_kv_part(in, k.k_scale, 2) &&
+           get_kv_part(in, k.v_scale, 3) && get_kv_part(in, k.pooled, 4);
+}
+// The K/V layers from `from` on: head, body, then the resumable load's boundary record (layers_done,
+// payload_done, the hasher snapshot).  A layer the gate refuses or that fails to read is reset and the parse
+// stops at the last complete boundary - `st` stays one call away from continuing (get_kv_layers is the whole
+// read's layer loop and the resumable load's continuation alike).
+bool get_kv_layers(In& in, SavedConversation& s, uint64_t from) {
+    for (size_t i = (size_t) from; i < s.kv.size(); ++i) {
+        ConversationKv& k = s.kv[i];
+        in.kv_layer = i;
+        if (!get_kv_layer_head(in, k)) { k = {}; return false; }
+        if (!get_kv_layer_body(in, k)) { k = {}; return false; }
+        if (in.record) {
+            in.record->layers_done = i + 1;
+            in.record->payload_done = in.payload_total - in.left;
+            in.record->hash = in.hash.snapshot();
+        }
+    }
+    return true;
+}
+
 bool get_payload(In& in, SavedConversation& s) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
@@ -793,16 +871,13 @@ bool get_payload(In& in, SavedConversation& s) {
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
     s.kv.resize((size_t) n);
-    for (auto& k : s.kv) {
-        in.kv_layer = (size_t) (&k - s.kv.data());
-        int64_t format = 0;
-        if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
-            !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
-        if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
-        k.format = (int) format;
-        if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
-            !in.buffer(k.pooled, 4)) return false;
+    if (in.record) {   // the resumable load: the meta end is a boundary too (a stop here continues the layers, not the meta)
+        in.record->prefix_done = true;
+        in.record->layers_total = n;
+        in.record->payload_done = in.payload_total - in.left;
+        in.record->hash = in.hash.snapshot();
     }
+    if (!get_kv_layers(in, s, 0)) return false;
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
     if (in.left == 16) {
@@ -869,6 +944,24 @@ uint64_t SessionHasher::digest() const {
     for (; i < npending_; ++i) { h ^= pending_[i] * P5; h = rotl(h, 11) * P1; }
     h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
     return h;
+}
+
+// The state at a byte boundary (docs/IDEMPOTENT_CACHE_MODE.md): a resumable load snapshots it where it stops and
+// restores it where it continues, so the digest of a load split over many calls equals the whole read's.
+SessionHasher::Snapshot SessionHasher::snapshot() const {
+    Snapshot s;
+    std::memcpy(s.lane, lane_, sizeof lane_);
+    std::memcpy(s.pending, pending_, sizeof pending_);
+    s.npending = npending_;
+    s.total = total_;
+    return s;
+}
+
+void SessionHasher::restore(const Snapshot& s) {
+    std::memcpy(lane_, s.lane, sizeof lane_);
+    std::memcpy(pending_, s.pending, sizeof pending_);
+    npending_ = s.npending;
+    total_ = s.total;
 }
 
 uint64_t session_hash64(const void* data, size_t n, uint64_t seed) {
@@ -1248,6 +1341,31 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 }
 
 namespace {
+// The header checks the whole and the resumable reads make alike: magic, checksum, version, the identity
+// (model/config fingerprints) and the size matching header+payload+trailer.  `payload` gets the payload length.
+// False: `error` says why.
+bool check_session_header(const uint8_t* h, uint64_t size, const SessionFileIdentity& id, uint64_t& payload,
+                          std::string& error) {
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, r0 = 0, r1 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8);
+    std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
+    if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
+    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
+    if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
+    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
+    if (payload > size || size - kHeader - kTrailer != payload) {
+        error = "session file: size " + std::to_string(size) + " does not match the header (" +
+                std::to_string(kHeader + payload + kTrailer) + ")";
+        return false;
+    }
+    return true;
+}
+
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
     error.clear();
@@ -1274,22 +1392,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     f.expected = size;
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
-    uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
-    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
-    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
-    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
-    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
-    if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
-    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
-    if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
-    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
-    if (payload > size || size - kHeader - kTrailer != payload) {
-        error = "session file: size " + std::to_string(size) + " does not match the header (" +
-                std::to_string(kHeader + payload + kTrailer) + ")";
-        return false;
-    }
+    uint64_t payload = 0;
+    if (!check_session_header(h, size, id, payload, error)) return false;   // st.error stays invalid (set above)
     if (limits.admit) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
@@ -1523,6 +1627,164 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     }
     if (status) *status = st;
     return ok;
+}
+
+// The resumable load (docs/IDEMPOTENT_CACHE_MODE.md): one call reads as far as the file, the limits and the
+// per-layer gate allow; a clean stop (the gate, the RAM preflight, an allocation failure) leaves `st` at the last
+// complete K/V layer and returns false with SessionError::memory - the next call continues from there.  Any other
+// failure (a corrupt file, another identity, I/O) is final for this state: the caller drops the entry.  The payload
+// hash covers the WHOLE file: the hasher's state is snapshotted at every boundary, so a load split over many calls
+// verifies exactly like one whole read.
+bool session_file_load_resume(const std::string& path, const SessionFileIdentity& id, SessionLoadState& st,
+                              std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
+    error.clear();
+    if (status) *status = SessionStatus{};
+    if (st.complete) return true;   // idempotent: the whole image is already held
+    RawFile raw;
+    uint64_t size = 0;
+    if (!raw.open_session(path, size)) {
+        error = "session file: " + path + ": " + raw.error();
+        if (status) status->error = raw.refused() ? SessionError::invalid : raw.kind();
+        return false;
+    }
+    if (size < kHeader + kTrailer) {
+        error = "session file: size " + std::to_string(size) + " is below the minimum";
+        if (status) status->error = SessionError::invalid;
+        return false;
+    }
+    const uint64_t max_size = session_read_max_file_bytes(limits);
+    if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = "session file: size " + std::to_string(size) + " exceeds this engine's limit" +
+                (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
+        if (status) status->error = SessionError::invalid;
+        return false;
+    }
+    // the RAM preflight, as the whole read's - but for the REST of the file: the layers already parsed are held by
+    // `st`, not read again
+    if (limits.admit) {
+        std::string why;
+        const uint64_t rest = st.payload_done ? size - kHeader - st.payload_done : size;
+        if (!limits.admit(session_read_peak_bytes(rest), why)) {
+            error = "session file: " + why;
+            if (status) status->error = SessionError::memory;   // a clean stop: the state keeps the progress
+            return false;
+        }
+    }
+    // The header and a FRESH load's payload share one source (its aligned blocks keep the O_DIRECT mode); a
+    // RESUMED load moves the raw file to its boundary and reads the rest through a second one, the first's
+    // prefetch buffer stale by then.
+    std::optional<FileSource> fopt, f2opt;
+    fopt.emplace(raw);
+    if (!fopt->ok()) {
+        error = "session file: " + fopt->error();
+        if (status) status->error = fopt->kind();
+        return false;
+    }
+    uint64_t payload = 0;
+    {
+        uint8_t h[kHeader];
+        if (!fopt->read(h, kHeader)) {
+            error = "session file: header read error: " + fopt->error();
+            if (status) status->error = fopt->kind();
+            return false;
+        }
+        if (!check_session_header(h, size, id, payload, error)) {
+            if (status) status->error = SessionError::invalid;
+            return false;
+        }
+    }
+    FileSource* src = &*fopt;
+    const bool resumed = st.prefix_done;
+    if (resumed) {
+        const uint64_t pos = kHeader + st.payload_done;
+        if (!raw.seek(pos)) {
+            error = "session file: seek error: " + raw.error();
+            if (status) status->error = raw.kind();
+            return false;
+        }
+        fopt.reset();
+        f2opt.emplace(raw);
+        if (!f2opt->ok()) {
+            error = "session file: " + f2opt->error();
+            if (status) status->error = f2opt->kind();
+            return false;
+        }
+        f2opt->base(pos);
+        src = &*f2opt;
+    }
+    if (limits.progress) src->progress.emplace(limits.progress);
+    src->expected = size;
+    In in{src, SessionHasher(0), payload, error, limits};
+    in.payload_total = payload;
+    in.record = &st;
+    in.gate = limits.admit_part;
+    bool parsed_all = false;
+    try {
+        if (!resumed) {
+            // a fresh state (or one whose meta parse failed): parse from the start; whatever a failed attempt left
+            // behind is dropped - the state, not the call, is the progress
+            st = SessionLoadState{};
+            in.record = &st;
+            parsed_all = get_payload(in, st.image);
+        } else {
+            // continue: restore the hasher at the boundary the load stopped at and read the layers left
+            in.hash.restore(st.hash);
+            in.left = payload - st.payload_done;
+            st.image.kv.resize((size_t) st.layers_total);
+            parsed_all = get_kv_layers(in, st.image, st.layers_done);
+#ifdef STRATA_WITH_LOOP
+            if (parsed_all) {   // the trailing loop key, as get_payload ends
+                st.image.loop_key = 0;
+                if (in.left == 16) {
+                    uint64_t magic = 0, lk = 0;
+                    if (!in.u64(magic) || !in.u64(lk)) {
+                        if (status) status->error = in.kind;
+                        return false;
+                    }
+                    if (magic != 0x4c4f4f504b455931ull) {
+                        error = "session file: invalid trailing payload bytes";
+                        if (status) status->error = SessionError::invalid;
+                        return false;
+                    }
+                    st.image.loop_key = lk;
+                }
+            }
+#endif
+        }
+    } catch (const std::bad_alloc&) {
+        // the layer in flight is reset by its own reader; the state stops at the last complete boundary
+        error = "session file: out of memory while reading " + path;
+        if (status) status->error = SessionError::memory;
+        return false;
+    }
+    if (!parsed_all) {
+        if (in.gated) {   // a clean stop: the gate refused the next layer; the state keeps the progress
+            if (status) status->error = SessionError::memory;
+            return false;
+        }
+        if (status) status->error = in.kind;
+        return false;   // a real failure (corruption, a read error): the caller drops the entry
+    }
+    uint8_t t[kTrailer];
+    if (!src->read(t, kTrailer)) {
+        error = "session file: trailer read error: " + src->error();
+        if (status) status->error = src->kind();
+        return false;
+    }
+    uint64_t ph = 0;
+    std::memcpy(&ph, t, 8);
+    if (ph != in.hash.digest()) {
+        error = "session file: payload checksum mismatch";
+        if (status) status->error = SessionError::invalid;
+        return false;
+    }
+    if (std::memcmp(t + 8, kEnd, 8) != 0) {
+        error = "session file: bad end marker";
+        if (status) status->error = SessionError::invalid;
+        return false;
+    }
+    st.complete = true;
+    return true;
 }
 
 bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, int64_t max_tokens,

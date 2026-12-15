@@ -33,6 +33,17 @@ public:
     explicit SessionHasher(uint64_t seed = 0);
     void update(const void* data, size_t n);
     uint64_t digest() const;
+    // The state at a byte boundary (docs/IDEMPOTENT_CACHE_MODE.md): a resumable load snapshots it at the last
+    // complete K/V layer and restores it when it continues, so the payload hash covers the whole file even when
+    // no single pass read it.  A copyable, opaque value.
+    struct Snapshot {
+        uint64_t lane[4];
+        uint8_t pending[32];
+        size_t npending = 0;
+        uint64_t total = 0;
+    };
+    Snapshot snapshot() const;
+    void restore(const Snapshot& s);
 private:
     void block(const uint8_t* p);
     uint64_t lane_[4];
@@ -231,6 +242,10 @@ struct SessionReadLimits {
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
+    // The RESUMABLE load's per-layer gate (session_file_load_resume): asked before each K/V layer's buffers are
+    // allocated, with that layer's bytes.  False stops the load at the last complete layer - the state stays and
+    // the next call continues (docs/IDEMPOTENT_CACHE_MODE.md).  Null: no gate (the whole read never uses it).
+    std::function<bool(uint64_t layer_bytes, std::string& why)> admit_part;
     SessionProgress progress;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
@@ -254,6 +269,30 @@ bool session_file_read_prefix(const std::string& path, const SessionFileIdentity
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+
+// --- Resumable (idempotent) load, docs/IDEMPOTENT_CACHE_MODE.md -------------------------------
+// A load is a pure, repeatable function of (file, identity): it can be stopped at a K/V layer boundary and
+// called again, continuing from the byte it reached.  The state below is the whole progress - there are no
+// hidden transitions.  `session_file_load_resume` reads as far as the file, the limits and the per-layer gate
+// (`limits.admit_part`) allow, and leaves `st` one call away from continuing.  A stopped load is not a failure:
+// it returns false with `status->error == SessionError::memory` and keeps `st`.  A complete load sets
+// `st.complete`; calling the function on a complete state is a no-op that returns true.
+struct SessionLoadState {
+    SavedConversation image;          // parsed so far: geometry, live, checkpoints and kv[0..layers_done)
+    uint64_t layers_total = 0;        // the K/V layers the file declares (valid once prefix_done)
+    uint64_t layers_done = 0;         // the complete K/V layers in image.kv
+    uint64_t payload_done = 0;        // payload bytes parsed and hashed: a layer boundary (or the meta end)
+    SessionHasher::Snapshot hash;     // the hasher state at payload_done
+    bool prefix_done = false;         // the meta and the layer count are parsed
+    bool complete = false;            // the whole file is read and verified
+};
+// Continue (or start) the resumable load of `path` into `st`.  False with `status->error == SessionError::memory`
+// is a clean stop (gate/admit/RAM): `st` keeps the progress, call again to continue.  Any other false is a real
+// failure (corrupt file, wrong identity, I/O): the caller drops the entry and re-reads the prompt.  The image is
+// only replaced as a whole at the end; a stopped load leaves `st.image` holding the layers parsed so far.
+bool session_file_load_resume(const std::string& path, const SessionFileIdentity& id, SessionLoadState& st,
+                              std::string& error, const SessionReadLimits& limits = {},
+                              SessionStatus* status = nullptr);
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
