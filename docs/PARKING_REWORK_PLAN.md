@@ -343,3 +343,41 @@ truncate the file mid-part, expect prefix restore + tail re-prefill, no crash, n
 - Old v1 entries: readable whole (today) and prefix (P4a) - same layout, no migration.
 - Rollback: the knob defaults to whole-restore; deleting the knob returns exactly today's code
   path.
+
+## P4 live results (2026-12-15, engine 0.1.79.1 + P4a..P4d)
+
+Partial restore is on and verified end to end. The pieces, in the order they were built:
+
+- **P4a** `session_file_read_prefix`: the longest prefix of a session file a checkpoint at or below
+  `max_tokens` covers; the K/V parts are walked by their size fields and read truncated (two-pass:
+  sizes, RAM admit, reads). conversation_file_prefix_test: 21 checks.
+- **P4b** `--conversation-restore-mib N` caps the restore read; an entry over the cap, or a whole read the
+  RAM gate refuses, goes through the prefix path; the entry stays on the SSD for a later whole read.
+- **P4b-2** the writer take-back honours the cap and a tight host (it used to pin the whole image in RAM
+  before the SSD branch ever ran).
+- **read_at + O_DIRECT**: unaligned random reads fell off an O_DIRECT file with EINVAL; read_at now leaves
+  direct like read_some (found with a standalone probe on a real spill file).
+- **P4c** the prefix restore resumes at the prefix: `taken` gets the prefix coverage (not the entry's token
+  count) and the chosen checkpoint stays in the chain (the session restore looks the resume point up in it;
+  erasing it made `checkpoint_restore` fail and took the engine down).
+- **P4d** the prefix coverage is read BEFORE `incoming.emplace(std::move(image))` - after the move the id
+  list is empty and the restore resumed at 0 (full re-prefill).
+
+Live, same profile, ~220k conversations, `--conversation-restore-mib 2800` (cap = 83% of a 3125 MiB entry,
+so every restore is a prefix restore):
+
+| step | wall | prompt_n (tail) | reused (prefix) |
+|---|---|---|---|
+| A1 | 27.7 s | 36251 | 181350 |
+| B1 | 27.8 s | 36272 | 181530 |
+| A2 | 27.9 s | 36251 | 181350 |
+| B2 | 27.6 s | 36272 | 181530 |
+| C1 | 28.0 s | 36362 | 181575 |
+| A3 | 27.7 s | 36251 | 181350 |
+| B3 | 27.9 s | 36272 | 181530 |
+
+Every switch reads back the ~181k prefix from the SSD in ~2 s and re-prefills only the ~36k tail
+(~1300 tok/s) - 28 s total against 126-128 s for a full re-prefill (4.5x), and the entry stays whole on the
+SSD. With the production config (no cap, host RAM free) the whole read wins and stays at 2.6 s
+(reused=217596, verified after removing the cap). The prefix path is the insurance for a tight host: it
+turns a would-be 126 s re-prefill (or a dropped entry) into a bounded tail re-prefill.
