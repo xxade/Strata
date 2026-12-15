@@ -21510,7 +21510,22 @@ int main(int argc, char** argv) {
 #endif
                         if (mi.first > m.first) { m = mi; at = i; }
                     }
-                    if (at != SIZE_MAX && m.first > floor_tokens) {
+                    // P4 (docs/PARKING_REWORK_PLAN.md): the writer's copy is RAM too, and this path runs before the
+                    // SSD branch; when the operator capped the restore, or the host is too tight for the whole image,
+                    // leave the item to the writer's done list and let the SSD branch read the longest prefix that
+                    // fits (the tail is re-prefilled) instead of pinning the whole image in RAM.
+                    bool over_cap = false, tight = false;
+                    if (at != SIZE_MAX) {
+                        over_cap = o.conversation_restore_mib > 0 &&
+                                   done[at].item.bytes() > ((uint64_t) o.conversation_restore_mib << 20);
+                        if (!over_cap) {
+                            if (const auto mem2 = strata::core::sample_host_memory()) {
+                                const uint64_t floor2 = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                                tight = mem2->available <= floor2 + done[at].item.bytes();
+                            }
+                        }
+                    }
+                    if (at != SIZE_MAX && m.first > floor_tokens && !over_cap && !tight) {
                         if (done[at].serial != 0) spill.drop_serial(done[at].serial);
                         std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
                                              "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
