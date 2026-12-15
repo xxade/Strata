@@ -133,3 +133,13 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .tier-vram { background: #2dd4a7; }
 .tier-ram { background: #4aa3ff; }
 .tier-ssd { background: #f5a623; }
+
+/* The per-conversation rows: one three-colour bar each, plus a direction chip (loaded / unloaded) */
+.conv-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.conv-row { display: grid; grid-template-columns: 76px 170px 1fr auto; gap: 10px; align-items: center; }
+.conv-id { font-family: monospace; font-size: 12px; opacity: 0.8; }
+.conv-tok { font-size: 12px; }
+.conv-bar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: rgba(128, 128, 128, 0.25); }
+.conv-chip { font-size: 11px; border-radius: 8px; padding: 1px 8px; white-space: nowrap; }
+.conv-chip.load { background: rgba(45, 212, 167, 0.18); color: #2dd4a7; }
+.conv-chip.unload { background: rgba(245, 166, 35, 0.18); color: #f5a623; }

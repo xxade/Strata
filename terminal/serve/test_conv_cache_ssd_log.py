@@ -81,6 +81,21 @@ class SsdTierLog(unittest.TestCase):
         self.assertEqual((st["tiers_ssd_mib"], st["tiers_ssd_convs"]), (9376, 3))
         self.assertIsNotNone(st["tiers_at"])
 
+    def test_conversations_are_tracked_with_direction(self):
+        PARK = ("strata serve: conversation cache: parked 217520 tokens in 12.0 ms; parked=1 bytes=3271557120 "
+                "evictions=0 snapshot_bytes=3271557120 reused_kv_bytes=0 conv=abcd1234\n")
+        SPILL = ("strata serve: conversation cache: spilled 217520 tokens to the SSD tier (the RAM gates refused; "
+                 "on the SSD tier) in 1266.3 ms; on SSD 1, 3125 MiB; size=3125 MiB conv=abcd1234\n")
+        READ = ("strata serve: conversation cache: read 217520 tokens back from the SSD tier in 1599.4 ms "
+                "(this prompt starts with 217515 of them); on SSD 1, 3125 MiB; conv=abcd1234\n")
+        st = self.poll_lines(PARK)
+        self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("ram", "unload"))
+        self.assertEqual(st["convs"]["abcd1234"]["mib"], 3271557120 >> 20)
+        st = self.poll_lines(SPILL)
+        self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["mib"]), ("ssd", 3125))
+        st = self.poll_lines(READ)
+        self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("live", "load"))
+
     def test_no_tier_line_turns_the_card_off(self):
         st = self.poll_lines(SSD_ON, NO_TIER)
         self.assertFalse(st["ssd_on"])

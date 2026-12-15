@@ -406,7 +406,7 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") { renderConvCache(m.conversation_cache); renderTiers(m.conversation_cache); }
+  if (tab === "monitor") { renderConvCache(m.conversation_cache); renderTiers(m.conversation_cache); renderConvs(m.conversation_cache); }
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -463,6 +463,26 @@ function renderTiers(c) {
     ["RAM", `${gb(r * 1048576)} (${fmt(c.tiers_ram_convs || 0)} conversations parked + host K/V copies)`],
     ["SSD", `${gb(s * 1048576)} (${fmt(c.tiers_ssd_convs || 0)} on the tier)`],
   ]);
+}
+
+function renderConvs(c) {
+  const list = $("conv-list");
+  const convs = Object.entries(c && c.convs ? c.convs : {});
+  if (!convs.length) { list.innerHTML = ""; return; }
+  convs.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+  const kv_total = (c.tiers_vram_mib || 0) + (c.tiers_ram_mib || 0);
+  const live_vram = kv_total ? (c.tiers_vram_mib || 0) / kv_total : 0.6;
+  list.innerHTML = convs.slice(0, 8).map(([id, v]) => {
+    const segs = v.where === "ram" ? { ram: 100 } : v.where === "ssd" ? { ssd: 100 }
+      : { vram: Math.round(100 * live_vram), ram: 100 - Math.round(100 * live_vram) };
+    const bar = ["vram", "ram", "ssd"].filter((k) => segs[k]).map((k) => `<div class="tier-seg tier-${k}" style="width:${segs[k]}%"></div>`).join("");
+    const chip = v.event === "load"
+      ? `<span class="conv-chip load">&#11015; loaded ${since(v.at)}</span>`
+      : `<span class="conv-chip unload">&#11014; unloaded ${since(v.at)}</span>`;
+    const size = v.mib ? ` &middot; ${gb(v.mib * 1048576)}` : "";
+    return `<div class="conv-row"><span class="conv-id">${id}</span><span class="conv-tok">${fmt(v.tokens || 0)} tokens${size}</span>` +
+      `<div class="conv-bar">${bar}</div>${chip}</div>`;
+  }).join("");
 }
 
 function renderTotals(t) {

@@ -15334,6 +15334,17 @@ int main(int argc, char** argv) {
         };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
+        // A stable short id for a conversation: the first tokens it starts with (the same prompt prefix gives the
+        // same id), so the monitor can follow one conversation across its park, spill and restore lines.
+        auto conv_short_id = [](auto const& ids) -> uint64_t {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < ids.size() && i < 64; ++i) {
+                h ^= (uint64_t) (uint32_t) ids[i];
+                h *= 1099511628211ull;
+            }
+            return h & 0xffffffffull;
+        };
+
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
             try {
                 std::string e;
@@ -15347,8 +15358,9 @@ int main(int argc, char** argv) {
                         spill_cost.saw_write(en->bytes, ms);
                     }
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
-                                         "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
-                                 (unsigned long long) (spill.bytes() >> 20));
+                                         "on SSD %zu, %llu MiB; size=%llu MiB conv=%08llx\n", img.live.ids.size(), why, ms, spill.size(),
+                                 (unsigned long long) (spill.bytes() >> 20), (unsigned long long) (img.bytes() >> 20),
+                                 (unsigned long long) conv_short_id(img.live.ids));
                 } else {
                     std::fprintf(stderr, "strata serve: conversation cache: could not spill %zu tokens to the SSD tier (%s): %s\n",
                                  img.live.ids.size(), why, e.c_str());
@@ -15789,10 +15801,11 @@ int main(int argc, char** argv) {
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu conv=%08llx\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes,
+                             (unsigned long long) conv_short_id(src.ids));
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (std::getenv("STRATA_PARK_TRACE"))
@@ -21546,9 +21559,10 @@ int main(int argc, char** argv) {
                     if (at != SIZE_MAX && m.first > floor_tokens && !over_cap && !tight) {
                         if (done[at].serial != 0) spill.drop_serial(done[at].serial);
                         std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
-                                             "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
+                                             "RAM, in %.1f ms (this prompt starts with %lld of them); conv=%08llx\n",
                                      done[at].item.live.ids.size(),
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first);
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first,
+                                     (unsigned long long) conv_short_id(ids));
                         incoming.emplace(std::move(done[at].item));
                         taken = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
                         from_ssd = true;   // (not the RAM tier's: no borrowing, no take from it)
@@ -21607,9 +21621,10 @@ int main(int argc, char** argv) {
                             spill_cost.saw_read(pb, std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
                             std::fprintf(stderr, "strata serve: conversation cache: restored a prefix of %zu of %zu tokens "
                                                  "from the SSD tier in %.1f ms; the tail is re-prefilled; the entry "
-                                                 "stays for a later whole read\n",
+                                                 "stays for a later whole read; conv=%08llx\n",
                                          image.live.ids.size(), sp_tokens,
-                                         std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t1).count(),
+                                         (unsigned long long) conv_short_id(ids));
                             return true;
                         };
                         // the operator's cap: an entry over it goes to the prefix path even when RAM would admit the whole
@@ -21644,9 +21659,10 @@ int main(int argc, char** argv) {
                             std::lock_guard<std::mutex> lk(spill_cost_mu);
                             spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                             std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                                 "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                                 "(this prompt starts with %lld of them); on SSD %zu, %llu MiB; conv=%08llx\n", sp_tokens,
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
-                                         spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                                         spill.size(), (unsigned long long) (spill.bytes() >> 20),
+                                         (unsigned long long) conv_short_id(ids));
                         }
                         const int64_t taken_tokens = (int64_t) image.live.ids.size();   // (before the move below)
                         incoming.emplace(std::move(image));

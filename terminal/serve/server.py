@@ -678,7 +678,11 @@ class ConvCacheLog:
         r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
+                       r"(?: evictions=(\d+))?(?: snapshot_bytes=(\d+))?")
+    # the per-conversation tag and the per-entry size the engine appends (parking rework, monitor rows)
+    CONV = re.compile(r"conv=([0-9a-f]{8})")
+    SIZE_MIB = re.compile(r"; size=(\d+) MiB")
+    SSD_PREFIX = re.compile(r"conversation cache: restored a prefix of (\d+) of (\d+) tokens from the SSD tier")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
@@ -730,7 +734,7 @@ class ConvCacheLog:
                       "ssd_queued": 0, "ssd_forced": 0, "ssd_taken": 0, "ssd_failed": 0,
                       "last_ssd_write": None, "last_ssd_read": None,
                       "tiers_vram_mib": None, "tiers_ram_mib": None, "tiers_ram_convs": None,
-                      "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None}
+                      "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None, "convs": {}}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -738,7 +742,14 @@ class ConvCacheLog:
         with self.lock:
             st = self._poll(path, start)
             st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
+            st["convs"] = {k: dict(v) for k, v in st["convs"].items()}
             return st
+
+    def _conv(self, line: str, tokens: int, where: str, event: str, mib=None, now=None) -> None:
+        m = self.CONV.search(line)
+        if not m:
+            return
+        self.state["convs"][m.group(1)] = {"tokens": tokens, "mib": mib, "where": where, "event": event, "at": now}
 
     def _refused(self, reason: str) -> None:
         st = self.state
@@ -836,6 +847,8 @@ class ConvCacheLog:
             if m:
                 st = self.state
                 st["ssd_writes"] += 1
+                sz = self.SIZE_MIB.search(line)
+                self._conv(line, int(m.group(1)), "ssd", "unload", int(sz.group(1)) if sz else None, now)
                 st["ssd_count"], st["ssd_mib"] = int(m.group(4)), int(m.group(5))
                 st["last_ssd_write"] = {"tokens": int(m.group(1)), "why": m.group(2),
                                         "ms": float(m.group(3)), "at": now}
@@ -844,6 +857,7 @@ class ConvCacheLog:
             if m:
                 st = self.state
                 st["ssd_reads"] += 1
+                self._conv(line, int(m.group(1)), "live", "load", None, now)
                 st["ssd_count"], st["ssd_mib"] = int(m.group(4)), int(m.group(5))
                 st["last_ssd_read"] = {"tokens": int(m.group(1)), "ms": float(m.group(2)),
                                        "reused": int(m.group(3)), "at": now}
@@ -855,6 +869,11 @@ class ConvCacheLog:
             m = self.SSD_TAKEN.search(line)
             if m:
                 self.state["ssd_taken"] += 1
+                self._conv(line, int(m.group(1)), "live", "load", None, now)
+                continue
+            m = self.SSD_PREFIX.search(line)
+            if m:
+                self._conv(line, int(m.group(1)), "live", "load", None, now)
                 continue
             if self.SSD_FORCED.search(line):
                 self.state["ssd_forced"] += 1
@@ -872,6 +891,9 @@ class ConvCacheLog:
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
+                if m.group(1) == "parked":
+                    self._conv(line, int(m.group(2)), "ram", "unload",
+                               (int(m.group(6)) >> 20) if m.group(6) else None, now)
                 else:
                     self._refused("put")
                 continue
