@@ -15369,7 +15369,14 @@ int main(int argc, char** argv) {
         // K/V resident on the GPU (VRAM), the parked snapshots plus the streamed states' host copies (RAM), and
         // the SSD tier.  One line per request, read by the Control's Conversation cache card.
         auto log_tiers = [&] {
-            const uint64_t vram = strata::core::qsa_kv_elastic_mapped_bytes();
+            // the resident KV window on the GPU: resident cells per QSA layer x layers x bytes per cell
+            // (INT8: K+V one byte a value, FP16 scales a 64 values); 0 resident (nothing streamed): the elastic pools
+            const int64_t res_cells = strata::core::qsa_kv_resident();
+            const int64_t per_cell = 2 * g.n_head_kv * g.head_dim * (strata::core::qsa_kv_int8() ? 1 : 2)
+                                   + (strata::core::qsa_kv_int8() ? 2 * g.n_head_kv * (g.head_dim / 64) : 0);
+            uint64_t vram = res_cells > 0 && g.n_qsa_layers() > 0
+                                ? (uint64_t) res_cells * (uint64_t) g.n_qsa_layers() * (uint64_t) per_cell
+                                : strata::core::qsa_kv_elastic_mapped_bytes();
             const uint64_t ram = conversations.bytes() + strata::core::qsa_kv_host_bytes();
             const uint64_t ssd = spill.bytes();
             std::fprintf(stderr, "strata serve: conversation cache: tiers: vram=%llu MiB, ram=%llu MiB (%zu convs parked), ssd=%llu MiB (%zu on tier)\n",
