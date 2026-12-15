@@ -315,10 +315,32 @@ inline ReplayResult replay(const std::string& path, const SessionFileIdentity& i
 // page, asking the gate (limits.admit_part) before each layer's payload; a false is a clean stop at the last
 // complete page (st keeps the progress, call again to continue).  Any other failure (corrupt record, identity,
 // I/O) is a real failure (the caller drops the entry).  The KV is assembled per layer: the page records of one
-// layer are concatenated into that layer's ConversationKv buffers, in page order.
+// layer are split into their five parts (k, v, k_scale, v_scale, pooled) and concatenated in page order into
+// that layer's ConversationKv buffers.
 //
-// `st` is the same SessionLoadState the session-file load uses (image, layers_done, payload_done, hash), so the
-// Loader's job machinery (held_bytes, progress, drop) works unchanged over either path.
+// The geometry (heads, head_dim, idx_dim) is NOT in the log - it is the model's, known at restore from the
+// identity; `geo` carries it so the parts split correctly.  `st` is the same SessionLoadState the session-file
+// load uses, so the Loader's job machinery (held_bytes, progress, drop) works unchanged over either path.
+struct KvGeometry {
+    int64_t n_head_kv = 2;
+    int64_t head_dim = 256;
+    int64_t idx_dim = 128;
+    bool int8 = true;          // INT8 KV (k_q/v_q int8 + fp16 scales); false: fp16 K/V (no scales)
+};
+
+// The five part sizes of one page (n_cells cells) of one layer, in ConversationKv order: k, v, k_scale,
+// v_scale, pooled.  Matches conversation_snapshot.cpp's layout() for the INT8 / fp16 formats.
+inline void page_part_sizes(const KvGeometry& geo, uint64_t n_cells, size_t parts[5]) {
+    const uint64_t per = geo.int8 ? (uint64_t) geo.head_dim : (uint64_t) geo.head_dim * 2;   // int8: 1 B/dim; fp16: 2
+    parts[0] = n_cells * geo.n_head_kv * per;                       // k
+    parts[1] = parts[0];                                            // v
+    const uint64_t scale_entries = geo.int8 ? (uint64_t) (geo.head_dim / 64) * 2 : 0;
+    parts[2] = geo.int8 ? n_cells * geo.n_head_kv * scale_entries * 2 : 0;   // k_scale (fp16)
+    parts[3] = parts[2];                                            // v_scale
+    const uint64_t pooled_rows = n_cells / 4 + (n_cells % 4 ? 1 : 0);   // one row per idx_block(4) cells
+    parts[4] = pooled_rows * geo.idx_dim * 4;                       // pooled (float32)
+}
+
 struct KvLogLoadState {
     ReplayResult replayed;            // the records read so far (the last good per layer+page)
     uint64_t pages_done = 0;          // complete pages assembled into st.image.kv
@@ -330,7 +352,7 @@ struct KvLogLoadState {
 // Continue (or start) the resumable load of `path` into `st`.  False with the gate's stop is a clean stop at the
 // last complete page; any other false is a real failure.  On success `out` holds the assembled image.
 inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentity& id, KvLogLoadState& st,
-                               SavedConversation& out, std::string& error,
+                               SavedConversation& out, std::string& error, const KvGeometry& geo,
                                const SessionReadLimits& limits = {}) {
     // read the whole log (the records are small; the bulk is the payload, read in one pass)
     std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -349,13 +371,11 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
         st.prefix_done = true;
     }
 
-    // parse the records from where we left off, keeping the last good per (layer,page)
+    // parse the records, keeping the last good per (layer,page); a torn record ends the scan
     auto key_of = [](uint32_t layer, uint32_t page) { return ((uint64_t) layer << 32) | page; };
     size_t at = kHeader;
-    // skip to the resume point: re-parse the records already done (pages_done) to find the offset
-    // (the log is append-only; we re-scan from the start but stop at the last good record before the torn tail)
     uint64_t max_page = 0;
-    std::vector<std::pair<uint64_t, size_t>> keys;   // (layer<<32|page) -> index into st.replayed.records
+    std::vector<std::pair<uint64_t, size_t>> keys;
     st.replayed.records.clear();
     st.replayed.torn = false;
     while (at < buf.size()) {
@@ -372,7 +392,6 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
         // the gate: ask before crossing into a new page (a clean stop at the last complete page)
         if (rec.layer != kIdxLayerMarker && rec.page_idx > st.pages_done) {
             if (limits.admit_part && !limits.admit_part(rec.payload.size(), error)) {
-                // a clean stop: keep the progress (pages_done), the caller continues later
                 st.replayed.complete_pages = st.pages_done;
                 st.replayed.tokens = (st.pages_done + 1) * st.replayed.header.page_size_cells;
                 return false;
@@ -385,34 +404,43 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
     st.replayed.error = error;
     st.complete = true;
 
-    // assemble the image: per layer, concatenate the page payloads into the layer's ConversationKv buffers
+    // assemble the image: per layer, split each page's payload into the five parts and concatenate in page order
     out = SavedConversation{};
-    // (the geometry key is the engine's concern at restore; here we carry the format code per layer's records)
     const uint64_t n_layers = st.replayed.header.n_qsa_layers;
     const uint64_t page_cells = st.replayed.header.page_size_cells;
     out.kv.resize(n_layers);
-    // group the records by layer
-    for (const auto& rec : st.replayed.records) {
-        if (rec.layer == kIdxLayerMarker) continue;   // the indexer row goes with the last layer's pooled
-        if (rec.layer >= n_layers) { error = "kv log: record for a layer past the header's count"; return false; }
-        ConversationKv& kv = out.kv[rec.layer];
-        kv.format = rec.format;
+    // group the records by layer, in page order
+    for (uint32_t layer = 0; layer < n_layers; ++layer) {
+        std::vector<const Record*> layer_recs;
+        for (const auto& rec : st.replayed.records)
+            if (rec.layer == layer) layer_recs.push_back(&rec);
+        std::sort(layer_recs.begin(), layer_recs.end(),
+                  [](const Record* a, const Record* b) { return a->page_idx < b->page_idx; });
+        ConversationKv& kv = out.kv[layer];
+        if (!layer_recs.empty()) kv.format = layer_recs.back()->format;
         kv.page_size = (int64_t) page_cells;
-        // append the record's payload to the layer's buffers (k, v, k_scale, v_scale, pooled in part order)
-        // the payload is the concatenation of the 5 parts for this layer+page; we store it whole in k for now
-        // (the part split is the engine's concern at restore; here we keep the bytes)
-        kv.cells += rec.n_cells;
-        // append the record's payload to the layer's k buffer via visit (ConversationBuffer has no data())
-        const size_t off = kv.k.size();
-        kv.k.resize(off + rec.payload.size());
-        {
-            size_t copied = 0;
-            kv.k.visit(off, rec.payload.size(), [&](uint8_t* p, size_t cnt, size_t at) {
-                std::memcpy(p, rec.payload.data() + (at - off), cnt);
-                copied += cnt;
-                return true;
-            });
-            (void) copied;
+        // the five part buffers, grown as pages are appended
+        ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+        size_t part_off[5] = {0, 0, 0, 0, 0};
+        for (const Record* rp : layer_recs) {
+            size_t parts[5];
+            page_part_sizes(geo, rp->n_cells, parts);
+            size_t need = 0;
+            for (int i = 0; i < 5; ++i) need += parts[i];
+            if (rp->payload.size() < need) { error = "kv log: a page record's payload is short of its parts"; return false; }
+            size_t po = 0;
+            for (int i = 0; i < 5; ++i) {
+                if (parts[i] == 0) continue;
+                const size_t off = part_off[i];
+                bufs[i]->resize(off + parts[i]);
+                bufs[i]->visit(off, parts[i], [&](uint8_t* p, size_t cnt, size_t at2) {
+                    std::memcpy(p, rp->payload.data() + po + (at2 - off), cnt);
+                    return true;
+                });
+                part_off[i] = off + parts[i];
+                po += parts[i];
+            }
+            kv.cells += rp->n_cells;
         }
     }
     out.live.ids.resize(st.replayed.tokens);   // the token count (the real ids come from the kvmeta side-car)

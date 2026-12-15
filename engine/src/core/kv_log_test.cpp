@@ -179,19 +179,37 @@ int main() {
     {
         const std::string path = tmp_path("kvlog_test6.kvlog");
         std::remove(path.c_str());
+        const kl::KvGeometry geo;   // INT8, n_head_kv 2, head_dim 256, idx_dim 128
+        // the five part sizes of one 4-cell page (k, v, k_scale, v_scale, pooled)
+        size_t parts[5];
+        kl::page_part_sizes(geo, 4, parts);
+        const size_t payload_sz = parts[0] + parts[1] + parts[2] + parts[3] + parts[4];
+        std::string payload(payload_sz, '\0');
+        // mark each part with a distinct byte so the split can be verified
+        size_t po = 0;
+        for (int i = 0; i < 5; ++i) { std::fill(payload.begin() + po, payload.begin() + po + parts[i], uint8_t('A' + i)); po += parts[i]; }
         kl::LogWriter w(path, id, 3, 4, 5);   // 3 layers, page 4 cells
         std::string err;
         w.open(err);
         // two page flushes: page 0 and page 1, three layers each
-        w.append({rec(0, 0, 4, "L0P0"), rec(1, 0, 4, "L1P0"), rec(2, 0, 4, "L2P0")}, err);
-        w.append({rec(0, 1, 4, "L0P1"), rec(1, 1, 4, "L1P1"), rec(2, 1, 4, "L2P1")}, err);
+        w.append({rec(0, 0, 4, payload), rec(1, 0, 4, payload), rec(2, 0, 4, payload)}, err);
+        w.append({rec(0, 1, 4, payload), rec(1, 1, 4, payload), rec(2, 1, 4, payload)}, err);
         kl::KvLogLoadState st;
         SavedConversation out;
-        check(kl::kv_log_load_resume(path, id, st, out, err), "the resumable load succeeds: " + err);
+        check(kl::kv_log_load_resume(path, id, st, out, err, geo), "the resumable load succeeds: " + err);
         check(st.complete, "the load is complete");
         check(st.replayed.tokens == 8, "2 pages * 4 cells = 8 tokens");
         check(out.kv.size() == 3, "3 layers in the image");
         check(out.kv[0].cells == 8, "layer 0 has 8 cells (2 pages)");
+        // the parts are split: k has 2 pages * parts[0], v same, scales same, pooled same
+        check(out.kv[0].k.size() == 2 * parts[0], "k holds 2 pages of K");
+        check(out.kv[0].v.size() == 2 * parts[1], "v holds 2 pages of V");
+        check(out.kv[0].k_scale.size() == 2 * parts[2], "k_scale holds 2 pages of scales");
+        check(out.kv[0].pooled.size() == 2 * parts[4], "pooled holds 2 pages of indexer rows");
+        // the part bytes are distinct (the split put each part in its own buffer): k starts with 'A'
+        bool k_is_A = false;
+        out.kv[0].k.visit(0, 1, [&](uint8_t* p, size_t, size_t) { k_is_A = (*p == 'A'); return true; });
+        check(k_is_A, "the k buffer holds the K part");
         std::remove(path.c_str());
     }
 
