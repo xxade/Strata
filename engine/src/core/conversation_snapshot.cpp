@@ -542,6 +542,60 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     return true;
 }
 
+// The append-only KV log's range read (phase A-prime, docs/KV_LOG_FORMAT.md): copies the cells [cell_from, cell_to)
+// of one layer's K/V into `out`, reading through transfer() - the same safe path the full save uses, so a
+// device-mapped host alias is read by cudaMemcpy, never a CPU dereference of a device pointer.  `out` is filled in
+// ConversationKv part order (k, v, k_scale, v_scale, pooled) for exactly the range's cells.
+bool conversation_kv_range_save(ConversationKv& out, const QsaState& st, const ModelGeometry& g,
+                                int64_t cell_from, int64_t cell_to, bool index, std::string& error) {
+    if (cell_from < 0 || cell_to <= cell_from) { error = "kv log: empty or negative cell range"; return false; }
+    // the layout at cell_to (the range's end) gives the per-cell geometry and the pooled rows up to cell_to
+    Layout lt{}, lf{};
+    if (!layout(st, g, cell_to, index, lt, error)) return false;
+    if (cell_from > 0 && !layout(st, g, cell_from, index, lf, error)) return false;
+    const int64_t n_cells = cell_to - cell_from;
+    const auto src = pools(st);
+    // the five parts' per-cell byte strides and the range's byte counts, derived from the full layout
+    const int64_t cells_to = lt.cells, cells_from = cell_from > 0 ? lf.cells : 0;
+    // k/v: data is cells_to * n_head_kv * per; the range takes [cells_from, cells_to) of it
+    const size_t stride_k = g.n_head_kv * (size_t)(st.kv_q4 ? (size_t)strata::kernels::kv_q4_bytes_per_head((int)g.head_dim)
+                                                            : g.head_dim * (st.kv_int8 || st.kv_hybrid ? 1 : 2));
+    const size_t stride_scale = (st.kv_int8 && !st.kv_q4) ? g.n_head_kv * (size_t)((g.head_dim / 64) * 2) * 2 : 0;
+    const size_t byte_from_k = (size_t)cells_from * stride_k;
+    const size_t byte_to_k = (size_t)cells_to * stride_k;
+    const size_t n_k = byte_to_k - byte_from_k;
+    // pooled: one row per idx_block(4) cells; the range's rows are [cell_from/4, cell_to/4)
+    const size_t row_from = index ? (size_t)(cell_from / strata::kernels::qsa_real_shapes().idx_block) : 0;
+    const size_t row_to = index ? (size_t)(cell_to / strata::kernels::qsa_real_shapes().idx_block) : 0;
+    const size_t stride_pooled = (size_t)g.idx_key_dim * sizeof(float);
+    const size_t byte_from_p = row_from * stride_pooled;
+    const size_t byte_to_p = row_to * stride_pooled;
+    const size_t n_p = byte_to_p - byte_from_p;
+    // size `out` to the range and fill each part through transfer()
+    out = ConversationKv{};
+    out.format = lt.format;
+    out.cells = n_cells;
+    out.heads = g.n_head_kv;
+    out.head_dim = g.head_dim;
+    out.page_size = lt.page_size;
+    out.pooled_rows = row_to - row_from;
+    out.idx_dim = g.idx_key_dim;
+    const std::array<size_t, 5> src_off = {byte_from_k, byte_from_k, (size_t)cells_from * stride_scale,
+                                           (size_t)cells_from * stride_scale, byte_from_p};
+    const std::array<size_t, 5> n = {n_k, n_k, (size_t)(cells_to - cells_from) * stride_scale,
+                                     (size_t)(cells_to - cells_from) * stride_scale, n_p};
+    std::array<ConversationBuffer*, 5> dst = {&out.k, &out.v, &out.k_scale, &out.v_scale, &out.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        if (n[i] == 0) continue;
+        if (!src[i]) { error = "kv log: a state buffer is missing for the range"; return false; }
+        dst[i]->resize(n[i]);
+        if (!dst[i]->visit(0, n[i], [&](uint8_t* p, size_t cnt, size_t at) {
+                return transfer(p, static_cast<const uint8_t*>(src[i]) + src_off[i] + at, cnt, error);
+            })) return false;
+    }
+    return true;
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};

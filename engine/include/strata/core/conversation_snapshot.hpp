@@ -18,6 +18,13 @@ size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int6
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
+// The append-only KV log's range read (phase A-prime, docs/KV_LOG_FORMAT.md): copies the cells [cell_from, cell_to)
+// of one layer's K/V into `out` (a ConversationKv sized to the range), reading through the same safe transfer() the
+// full save uses - so a device-mapped host alias is read by cudaMemcpy, never a CPU dereference of a device pointer.
+// `out` is filled in ConversationKv part order (k, v, k_scale, v_scale, pooled) for exactly the range's cells; the
+// caller appends `out` to the log's page record.  Returns false on a bad range or a failed copy.
+bool conversation_kv_range_save(ConversationKv& out, const QsaState& state, const ModelGeometry& g,
+                                int64_t cell_from, int64_t cell_to, bool include_index, std::string& error);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.

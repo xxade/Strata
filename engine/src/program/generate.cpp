@@ -15967,10 +15967,13 @@ int main(int argc, char** argv) {
         // page boundary), written calmly, instead of rewriting the whole prefix every checkpoint.
         int64_t kvlog_last_cells = 0;                 // the cells already on disk (the delta starts here)
         std::string kvlog_path;                       // conv-<serial>.kvlog (set on the first flush)
+        bool kvlog_opened = false;                    // the header is written once per dialog (the first flush)
         auto kvlog_flush = [&](int64_t L) -> bool {
             if (!spill.enabled() || L < 1 || !stages.empty()) return false;
             const int64_t cells = ((L + 3) / 4) * 4;   // whole cells (page_size 4)
             if (cells <= kvlog_last_cells) return true;   // nothing new since the last flush
+            std::fprintf(stderr, "strata serve: conversation cache: KV log flush at %lld cells (last %lld)\n",
+                         (long long) cells, (long long) kvlog_last_cells);
             // the log's identity and geometry
             strata::core::SessionFileIdentity lid;
             std::string err;
@@ -15978,55 +15981,48 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: the KV log is off: no fingerprint (%s)\n", err.c_str());
                 return false;
             }
+            std::fprintf(stderr, "strata serve: conversation cache: KV log: identity ok\n");
             // the log path: the conv short id (as the spill tier's serial proxy)
             const uint64_t cid = conv_short_id(std::vector<int32_t>(cur.begin(), cur.begin() + L));
             if (kvlog_path.empty()) {
                 kvlog_path = spill.dir() / ("conv-" + std::to_string(cid) + ".kvlog");
             }
-            // the host pools' layout (INT8 mode: k_q, v_q, k_scale, v_scale, idx_pooled)
+            std::fprintf(stderr, "strata serve: conversation cache: KV log: path %s\n", kvlog_path.c_str());
+            // the host pools' layout: 12 QSA layers, page_size 4 cells
             const int64_t n_qsa = g.n_qsa_layers();
             const int64_t page_cells = 4;
-            const int64_t per = g.head_dim;            // INT8: 1 byte per dim
-            const int64_t scale_entries = (g.head_dim / 64) * 2;
             std::vector<strata::core::kv_log::Record> recs;
-            for (int64_t layer = 0; layer < n_qsa; ++layer) {
-                const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (size_t) layer];
-                // the new cells: from kvlog_last_cells to cells
-                const int64_t new_cells = cells - kvlog_last_cells;
-                if (new_cells <= 0) continue;
-                // split the new cells into pages (4 cells each)
-                for (int64_t page_start = kvlog_last_cells; page_start < cells; page_start += page_cells) {
-                    const int64_t page_end = std::min(page_start + page_cells, cells);
-                    const int64_t n_cells = page_end - page_start;
-                    const uint32_t page_idx = (uint32_t) (page_start / page_cells);
-                    // build the payload: k, v, k_scale, v_scale, pooled for this layer+page
+            // the new cells: from kvlog_last_cells to cells, split into pages (4 cells each)
+            for (int64_t page_start = kvlog_last_cells; page_start < cells; page_start += page_cells) {
+                const int64_t page_end = std::min(page_start + page_cells, cells);
+                const uint32_t page_idx = (uint32_t) (page_start / page_cells);
+                for (int64_t layer = 0; layer < n_qsa; ++layer) {
+                    const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (size_t) layer];
+                    // read the page's cells through the safe range read (transfer()/cudaMemcpy handles a device-mapped
+                    // host alias; a raw CPU dereference of one would crash - the full save's own path, forked to a range)
+                    strata::core::ConversationKv kv;
+                    std::string rerr;
+                    if (!strata::core::conversation_kv_range_save(kv, q, g, page_start, page_end, true, rerr)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: the KV log range read failed (layer %lld, %s)\n",
+                                     (long long) layer, rerr.c_str());
+                        continue;   // a layer that cannot be read yet: the log is partial, not fatal
+                    }
+                    // serialise the five parts into the record's payload (ConversationKv part order)
                     std::string payload;
-                    // k: new_cells * n_head_kv * per bytes from host.k_q + page_start*n_head_kv*per
-                    const int64_t k_off = page_start * g.n_head_kv * per;
-                    const int64_t k_n = n_cells * g.n_head_kv * per;
-                    payload.append((const char*) q.host.k_q + k_off, (size_t) k_n);
-                    // v: same as k
-                    payload.append((const char*) q.host.v_q + k_off, (size_t) k_n);
-                    // k_scale: new_cells * n_head_kv * scale_entries * 2 (fp16) bytes
-                    const int64_t s_off = page_start * g.n_head_kv * scale_entries;
-                    const int64_t s_n = n_cells * g.n_head_kv * scale_entries * 2;
-                    payload.append((const char*) q.host.k_scale + s_off, (size_t) s_n);
-                    // v_scale: same
-                    payload.append((const char*) q.host.v_scale + s_off, (size_t) s_n);
-                    // pooled: 1 row (idx_block 4 cells) * idx_dim * 4 bytes
-                    const int64_t p_off = (page_start / 4) * g.idx_key_dim * 4;
-                    payload.append((const char*) q.idx_pooled + p_off, (size_t) (g.idx_key_dim * 4));
+                    for (strata::core::ConversationBuffer* b : {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled}) {
+                        b->visit(0, b->size(), [&](uint8_t* p, size_t n, size_t) { payload.append((const char*) p, n); return true; });
+                    }
                     strata::core::kv_log::Record rec;
                     rec.layer = (uint32_t) layer;
                     rec.page_idx = page_idx;
-                    rec.n_cells = (uint32_t) n_cells;
-                    rec.format = (uint16_t) strata::core::qsa_kv_format(q);
+                    rec.n_cells = (uint32_t) (page_end - page_start);
+                    rec.format = (uint16_t) kv.format;
                     rec.len = (uint32_t) payload.size();
                     rec.payload = std::move(payload);
                     recs.push_back(std::move(rec));
-                    payload.clear();
                 }
             }
+            if (recs.empty()) return true;   // nothing new to write
             // the indexer row (layer marker) per page
             for (int64_t page_start = kvlog_last_cells; page_start < cells; page_start += page_cells) {
                 const uint32_t page_idx = (uint32_t) (page_start / page_cells);
@@ -16038,19 +16034,26 @@ int main(int argc, char** argv) {
                 rec.len = 0;   // the indexer row is empty here (the pooled goes with the layers)
                 recs.push_back(std::move(rec));
             }
-            // open the log (header) on the first flush, then append
-            static std::optional<strata::core::kv_log::LogWriter> kvlog_writer;
-            if (!kvlog_writer) {
-                kvlog_writer.emplace(kvlog_path, lid, (uint64_t) n_qsa, page_cells, (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
-                if (!kvlog_writer->open(err)) {
+            // open the log (header) on the first flush, then append.  The header is written once per dialog
+            // (kvlog_opened); later flushes only append.  The writer is per-request (a static would carry the first
+            // dialog's path and identity into the next one); kvlog_path/kvlog_last_cells above are likewise
+            // per-request, so the log and its delta state belong to this dialog alone.
+            if (!kvlog_opened) {
+                strata::core::kv_log::LogWriter w(kvlog_path, lid, (uint64_t) n_qsa, page_cells,
+                                                  (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
+                if (!w.open(err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: the KV log could not open: %s\n", err.c_str());
-                    kvlog_writer.reset();
                     return false;
                 }
+                kvlog_opened = true;
             }
-            if (!kvlog_writer->append(recs, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: the KV log append failed: %s\n", err.c_str());
-                return false;
+            {
+                strata::core::kv_log::LogWriter w(kvlog_path, lid, (uint64_t) n_qsa, page_cells,
+                                                  (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
+                if (!w.append(recs, err)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: the KV log append failed: %s\n", err.c_str());
+                    return false;
+                }
             }
             const int64_t delta_cells = cells - kvlog_last_cells;
             kvlog_last_cells = cells;
