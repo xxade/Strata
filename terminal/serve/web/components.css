@@ -153,6 +153,19 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .mem-legend__item { display: inline-flex; align-items: center; gap: 4px; }
 .mem-legend__item .mem-seg, .mem-legend__item .tier-seg { width: 9px; height: 9px; border-radius: 2px; }
 .mem-card .mem-legend { margin: 6px 0 2px; font-size: 11px; }
+.mem-legend__item .dot { width: 9px; height: 9px; border-radius: 50%; }
+.dot-load { background: #2dd4a7; }
+.dot-unload { background: #f5a623; }
+.dot-preload { background: #ffd23f; }
+.dot-failed { background: #e5484d; }
+/* The Memory State table: one row per conversation, bytes per layer */
+.mem-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+.mem-table th { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.6; text-align: left; padding: 2px 8px 4px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.25); font-weight: 600; }
+.mem-table td { padding: 4px 8px 4px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.12); }
+.mem-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.mem-table th.num { text-align: right; }
+.mem-hash { font-family: monospace; font-size: 11px; opacity: 0.85; }
+.mem-total td { border-top: 1px solid rgba(128, 128, 128, 0.25); border-bottom: none; opacity: 0.75; font-weight: 600; }
 .conv-chip.preload { background: rgba(255, 210, 63, 0.16); color: #ffd23f; }
 .conv-chip.failed { background: rgba(229, 72, 77, 0.16); color: #e5484d; }
 

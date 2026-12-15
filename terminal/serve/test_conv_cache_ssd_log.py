@@ -156,6 +156,19 @@ class SsdTierLog(unittest.TestCase):
         self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("live", "load"))
         self.assertEqual(st["restores"], 1)
 
+    def test_the_row_keeps_the_longest_known_length_and_size(self):
+        # an event names a resume point or a park length, not the dialog's length: the row shows the most
+        # the engine ever said, and a size-less event does not erase the size
+        PARK = ("strata serve: conversation cache: parked 217520 tokens in 12.0 ms; parked=1 bytes=3271557120 "
+                "evictions=0 snapshot_bytes=3271557120 reused_kv_bytes=0 conv=abcd1234\n")
+        RESUME = ("strata serve: conversation cache: restored 100000 tokens (checkpoint) in 5.0 ms; "
+                  "parked=1 bytes=3271557120; conv=abcd1234\n")
+        st = self.poll_lines(PARK, RESUME)
+        self.assertEqual(st["convs"]["abcd1234"]["tokens"], 217520)
+        self.assertEqual(st["convs"]["abcd1234"]["mib"], 3271557120 >> 20)
+        st = self.poll_lines(RESUME, PARK)
+        self.assertEqual(st["convs"]["abcd1234"]["tokens"], 217520)
+
     def test_cache_op_tracks_loading_and_unloading(self):
         LOAD = "strata serve: conversation cache: loading conv=abcd1234 from the SSD tier\n"
         UNL = "strata serve: conversation cache: unloading conv=7657a008 to the SSD tier\n"

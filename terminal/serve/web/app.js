@@ -501,7 +501,8 @@ function renderMemoryState(c) {
     m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
   ].filter(Boolean).join(" · ");
   $("mem-loc-legend").innerHTML = memLegend([
-    ["tier-seg tier-vram", "VRAM · live"], ["tier-seg tier-ram", "RAM · parked"], ["tier-seg tier-ssd", "SSD"],
+    ["dot dot-load", "live · loading"], ["dot dot-unload", "parked · on SSD"],
+    ["dot dot-preload", "preload paused"], ["dot dot-failed", "failed"],
   ]);
   renderMemConvs(c);
 }
@@ -510,47 +511,59 @@ function memSize(bytes) {   // MiB below a GiB, GiB above: a 143 MiB conversatio
   const mib = bytes / 1048576;
   return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.round(mib)} MiB`;
 }
+// The Memory State table: one row per conversation - when it last moved, its hash, its state, the longest
+// length known, its size, and its bytes in each layer.  A paused preload splits its size between RAM (loaded)
+// and SSD (the rest); the live dialog's KV window (VRAM) and host copy (RAM) are the singleton live row's.
+function memState(v, id, c) {
+  const job = (c.jobs || {})[id];
+  const cop = c.cache_op && c.cache_op.conv === id ? c.cache_op : null;
+  if (job && job.state === "stopped") return ["preload", `preload ${memSize(job.progress)} / ${memSize(job.total)}`];
+  if ((job && job.state === "continuing") || (cop && cop.op === "loading")) return ["load", "loading…"];
+  if (job && job.state === "failed") return ["failed", "failed"];
+  if (cop && cop.op === "unloading") return ["unload", "unloading…"];
+  if (v.where === "live") return ["load", "live"];
+  if (v.where === "ram") return ["unload", "parked"];
+  if (v.where === "ssd") return ["unload", "on SSD"];
+  return ["unload", v.event === "load" ? "loaded" : "unloaded"];
+}
 function renderMemConvs(c) {
   const list = $("mem-convs");
   const convs = Object.entries(c && c.convs ? c.convs : {});
   const jobs = (c && c.jobs) || {};
+  const m = c.mem || {};
   if (!convs.length && !Object.keys(jobs).length) { list.innerHTML = ""; return; }
   convs.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
-  const kv_total = (c.tiers_vram_mib || 0) + (c.tiers_ram_mib || 0);
-  const live_vram = kv_total ? (c.tiers_vram_mib || 0) / kv_total : 0.6;
-  list.innerHTML = convs.slice(0, 8).map(([id, v]) => {
+  let tv = 0, tr = 0, ts = 0, tsize = 0, ttok = 0;
+  const rows = convs.map(([id, v]) => {
+    const [cls, state] = memState(v, id, c);
     const job = jobs[id];
-    // where it lives, by share: a paused preload splits ram (loaded) | ssd (the rest); a live dialog its KV split
-    let segs;
+    let vram = 0, ram = 0, ssd = 0;
+    let size = (v.mib || 0) * 1048576;
     if (job && job.state === "stopped" && job.total) {
-      const done = Math.round((100 * job.progress) / job.total);
-      segs = { ram: done, ssd: 100 - done };
+      ram = job.progress; ssd = Math.max(0, job.total - job.progress); size = job.total;
+    } else if (v.where === "live") {
+      vram = m.kv_live || 0; ram = m.host_live || 0;
     } else if (v.where === "ram") {
-      segs = { ram: 100 };
+      ram = size;
     } else if (v.where === "ssd") {
-      segs = { ssd: 100 };
-    } else {
-      segs = { vram: Math.round(100 * live_vram), ram: 100 - Math.round(100 * live_vram) };
+      ssd = size;
     }
-    const bar = ["vram", "ram", "ssd"].filter((k) => segs[k]).map((k) => `<div class="tier-seg tier-${k}" style="width:${segs[k]}%"></div>`).join("");
-    let chip;
-    if (job && job.state === "stopped") {
-      chip = `<span class="conv-chip preload">&#10227; preload ${memSize(job.progress)} / ${memSize(job.total)} — continues on the next switch</span>`;
-    } else if (job && job.state === "continuing" || (c.cache_op && c.cache_op.conv === id && c.cache_op.op === "loading")) {
-      chip = `<span class="conv-chip load">&#10227; loading&hellip;</span>`;
-    } else if (job && job.state === "failed") {
-      chip = `<span class="conv-chip failed">&#10007; load failed — the entry is dropped</span>`;
-    } else if (c.cache_op && c.cache_op.conv === id && c.cache_op.op === "unloading") {
-      chip = `<span class="conv-chip unload">&#11014; unloading&hellip;</span>`;
-    } else if (v.event === "load") {
-      chip = `<span class="conv-chip load">&#11015; loaded ${since(v.at)}</span>`;
-    } else {
-      chip = `<span class="conv-chip unload">&#11014; unloaded ${since(v.at)}</span>`;
-    }
-    const size = v.mib ? ` &middot; ${memSize(v.mib * 1048576)}` : "";
-    return `<div class="conv-row"><span class="conv-id">${id}</span><span class="conv-tok">${fmt(v.tokens || 0)} tokens${size}</span>` +
-      `<div class="conv-bar">${bar}</div>${chip}</div>`;
-  }).join("");
+    tv += vram; tr += ram; ts += ssd; tsize += size; ttok += v.tokens || 0;
+    return `<tr><td class="num muted small">${since(v.at)}</td><td class="mem-hash">${id}</td>` +
+      `<td><span class="conv-chip ${cls}">${state}</span></td>` +
+      `<td class="num">${fmt(v.tokens || 0)}</td>` +
+      `<td class="num">${size ? memSize(size) : "—"}</td>` +
+      `<td class="num">${vram ? memSize(vram) : "—"}</td>` +
+      `<td class="num">${ram ? memSize(ram) : "—"}</td>` +
+      `<td class="num">${ssd ? memSize(ssd) : "—"}</td></tr>`;
+  });
+  list.innerHTML = `<table class="mem-table"><thead><tr><th>TIME</th><th>HASH</th><th>STATE</th>` +
+    `<th class="num">TOKENS</th><th class="num">SIZE</th><th class="num">VRAM</th><th class="num">RAM</th><th class="num">SSD</th></tr></thead>` +
+    `<tbody>${rows.join("")}` +
+    `<tr class="mem-total"><td></td><td></td><td>total</td>` +
+    `<td class="num">${fmt(ttok)}</td><td class="num">${tsize ? memSize(tsize) : "—"}</td>` +
+    `<td class="num">${tv ? memSize(tv) : "—"}</td><td class="num">${tr ? memSize(tr) : "—"}</td>` +
+    `<td class="num">${ts ? memSize(ts) : "—"}</td></tr></tbody></table>`;
 }
 
 function renderTotals(t) {

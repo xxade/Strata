@@ -145,7 +145,7 @@
         <div class="req-head"><span class="card-title">Memory State</span><span class="muted small" id="mem-sum"></span></div>
         <div class="mem-legend" id="mem-loc-legend"></div>
         <div class="conv-list" id="mem-convs"></div>
-        <p class="muted small" id="mem-note">Where the conversations live: the active dialog (green), parked in RAM (blue), on the SSD tier (orange). A preload paused at a layer boundary shows its split: loaded (blue) and still on SSD (orange). Updated per request.</p>
+        <p class="muted small" id="mem-note">One row per conversation: when it last moved, its hash, its state, the longest length known, its size, and its bytes in each layer. A preload paused at a layer boundary splits its size between RAM (loaded) and SSD (the rest) and continues on the next switch. Updated per request.</p>
       </div>
 
       <div class="monitor-row">

@@ -757,7 +757,13 @@ class ConvCacheLog:
         if not m:
             return
         self.state["cache_op"] = None   # a completion line ends whatever the move was
-        self.state["convs"][m.group(1)] = {"tokens": tokens, "mib": mib, "where": where, "event": event, "at": now}
+        old = self.state["convs"].get(m.group(1))
+        # the tokens are the LONGEST length known for the conversation: an event names a resume point or a park
+        # length, not the dialog's length - the row shows the most the engine has ever said
+        self.state["convs"][m.group(1)] = {
+            "tokens": max(tokens, old["tokens"]) if old else tokens,
+            "mib": mib if mib is not None else (old["mib"] if old else None),
+            "where": where, "event": event, "at": now}
 
     def _ink_line(self, line: str, now: float) -> None:
         """One line of strata-inkling's serve loop (see INK_*): the same card, the same counters."""
