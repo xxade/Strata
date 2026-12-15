@@ -410,6 +410,8 @@ public:
         while (n) {
             const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
             if (r < 0 && errno == EINTR) continue;
+            // an unaligned random read (the P4 prefix walk) on an O_DIRECT file: leave direct, like read_some
+            if (r < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
             if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
             p += r; n -= (size_t) r; offset += (uint64_t) r;
         }
