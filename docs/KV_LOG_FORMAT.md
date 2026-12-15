@@ -189,20 +189,14 @@ when RAM is short, continues from there. The existing stop/continue machinery
 - **A′.4 — live test**: a 90k prefill shows calm ~200 MiB/period appends (not
   racy 1 GiB snapshots); a resume reads the log back; interruption valid-to-boundary.
 
-## 11. Open questions (answered before code)
+## 11. Open questions — ANSWERED (the user confirmed)
 
-1. **kvmeta side-car vs state in the log**: the running state (~120 MiB) in a
-   separate `.kvmeta` session file (rewritten rarely), or appended into the log at
-   checkpoint boundaries? Proposal: side-car (simpler log, state is small+fixed).
-2. **Flush cadence**: one flush per checkpoint period (~200 MiB), or per page
-   boundary (4096 tiny flushes)? Proposal: per period (calm, bounded).
-3. **CRC**: crc32c per record (cheap, detects torn tail)? Proposal: yes.
-4. **Flag**: reuse `--kv-stream-every` (N = decode page-flush period) or a new
-   `--kv-log`? Proposal: reuse `--kv-stream-every` (it already means "stream the
-   KV"; the log is the mechanism, the flag the on/off + period).
-5. **Phase A fate**: replace the full-snapshot stream writer entirely, or keep it
-   as a fallback? Proposal: replace (the log supersedes it); keep the code path
-   behind a flag until the log is proven live.
+1. **State in side-car**: `.kvmeta` session file (rewritten rarely), NOT in the log. ✔
+2. **Flush cadence**: one flush per checkpoint period (~200 MiB), calm. ✔
+3. **CRC**: crc32c per record. ✔
+4. **Flag**: reuse `--kv-stream-every`. ✔
+5. **Phase A fate**: REPLACE the full-snapshot stream writer (keep the code path
+   behind a flag until the log is proven live). ✔
 
 ## 12. Risks
 
