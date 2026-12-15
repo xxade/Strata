@@ -15968,12 +15968,10 @@ int main(int argc, char** argv) {
         int64_t kvlog_last_cells = 0;                 // the cells already on disk (the delta starts here)
         std::string kvlog_path;                       // conv-<serial>.kvlog (set on the first flush)
         bool kvlog_opened = false;                    // the header is written once per dialog (the first flush)
+        uint64_t kvlog_cid = 0;                       // the dialog whose log these belong to (0: none yet)
         auto kvlog_flush = [&](int64_t L) -> bool {
             if (!spill.enabled() || L < 1 || !stages.empty()) return false;
             const int64_t cells = ((L + 3) / 4) * 4;   // whole cells (page_size 4)
-            if (cells <= kvlog_last_cells) return true;   // nothing new since the last flush
-            std::fprintf(stderr, "strata serve: conversation cache: KV log flush at %lld cells (last %lld)\n",
-                         (long long) cells, (long long) kvlog_last_cells);
             // the log's identity and geometry
             strata::core::SessionFileIdentity lid;
             std::string err;
@@ -15981,13 +15979,18 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: the KV log is off: no fingerprint (%s)\n", err.c_str());
                 return false;
             }
-            std::fprintf(stderr, "strata serve: conversation cache: KV log: identity ok\n");
-            // the log path: the conv short id (as the spill tier's serial proxy)
+            // the log path: the conv short id (as the spill tier's serial proxy).  A new dialog (a changed cid)
+            // starts a new log: the delta state and the opened flag reset, so two dialogs never share one file.
             const uint64_t cid = conv_short_id(std::vector<int32_t>(cur.begin(), cur.begin() + L));
-            if (kvlog_path.empty()) {
+            if (cid != kvlog_cid) {
+                kvlog_cid = cid;
+                kvlog_last_cells = 0;
+                kvlog_opened = false;
                 kvlog_path = spill.dir() / ("conv-" + std::to_string(cid) + ".kvlog");
             }
-            std::fprintf(stderr, "strata serve: conversation cache: KV log: path %s\n", kvlog_path.c_str());
+            if (cells <= kvlog_last_cells) return true;   // nothing new since the last flush
+            std::fprintf(stderr, "strata serve: conversation cache: KV log flush conv=%08llx at %lld cells (last %lld)\n",
+                         (unsigned long long) cid, (long long) cells, (long long) kvlog_last_cells);
             // the host pools' layout: 12 QSA layers, page_size 4 cells
             const int64_t n_qsa = g.n_qsa_layers();
             const int64_t page_cells = 4;
@@ -16034,10 +16037,9 @@ int main(int argc, char** argv) {
                 rec.len = 0;   // the indexer row is empty here (the pooled goes with the layers)
                 recs.push_back(std::move(rec));
             }
-            // open the log (header) on the first flush, then append.  The header is written once per dialog
-            // (kvlog_opened); later flushes only append.  The writer is per-request (a static would carry the first
-            // dialog's path and identity into the next one); kvlog_path/kvlog_last_cells above are likewise
-            // per-request, so the log and its delta state belong to this dialog alone.
+            // open the log (header) on the first flush of a dialog, then append.  The header is written once per
+            // dialog (kvlog_opened); later flushes only append.  A changed cid (a new dialog) resets kvlog_opened,
+            // kvlog_last_cells and kvlog_path above, so two dialogs never share one file.
             if (!kvlog_opened) {
                 strata::core::kv_log::LogWriter w(kvlog_path, lid, (uint64_t) n_qsa, page_cells,
                                                   (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
