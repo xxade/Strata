@@ -294,6 +294,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
     r.mem_available = *available;
     r.available = *available;
     r.source = MemorySource::meminfo;
+    r.total = total.value_or(0);
     r.limit = total.value_or(0);
     r.current = total && *total >= *available ? *total - *available : 0;
     for (const CgroupScan::Limit& l : cg.limits) {

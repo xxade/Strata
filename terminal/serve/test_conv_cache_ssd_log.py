@@ -1,6 +1,7 @@
-"""The Monitor's Conversation cache card reads the strata engine's SSD tier lines (parking rework P1/P3): the tier's
-start line, a park the RAM gates refused written to disk, one read back, one queued to the background writer (P3),
-one taken back while the writer still holds it, and a write that failed."""
+"""The Monitor's Memory State card reads the strata engine's conversation-cache lines: the SSD tier's start line,
+its writes and reads back, the per-request tiers line with the Memory State section (docs/MONITOR_IDEMPOTENT_PLAN.md)
+and the idempotent mode's loader jobs (docs/IDEMPOTENT_CACHE_MODE.md).  The legacy crutch lines (the RAM-gate
+refusals, the prefix restore, the writer queue) are no longer parsed."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,19 +16,25 @@ SPILL = ("strata serve: conversation cache: spilled 217860 tokens to the SSD tie
          "SSD tier) in 1266.3 ms; on SSD 1, 3125 MiB\n")
 SPILL_BG = ("strata serve: conversation cache: spilled 218011 tokens to the SSD tier (parked, written in the "
             "background) in 13301.9 ms; on SSD 3, 9376 MiB\n")
-QUEUE = ("strata serve: conversation cache: queued 218011 tokens for the SSD tier (the RAM gates refused; on the "
-         "SSD tier); the request does not wait for the disk\n")
 READ = ("strata serve: conversation cache: read 217860 tokens back from the SSD tier in 1599.4 ms (this prompt "
         "starts with 217855 of them); on SSD 1, 3125 MiB\n")
-FORCED = "strata serve: conversation cache: RAM budget short for a 3125 MiB snapshot; capturing it for the SSD tier\n"
-TAKEN = ("strata serve: conversation cache: took 217855 tokens back from the SSD writer, still in RAM, in 230.0 ms "
-         "(this prompt starts with 217855 of them)\n")
 FAILED = "strata serve: conversation cache: could not spill 217860 tokens to the SSD tier (disk full): no space left\n"
 NO_TIER = "strata serve: conversation cache: no SSD tier: the disk is not writable\n"
+TIER = ("strata serve: conversation cache: tiers: vram=4096 MiB, ram=3291 MiB (2 convs parked), "
+        "ssd=9376 MiB (3 on tier), mem: vram_total=12884901888 vram_free=1073741824 weights=7087640576 "
+        "experts=3221225472 kv_live=2147483648, ram_total=32212254720 ram_avail=7516192768 host_live=3623878656 "
+        "parked=4294967296 loader=1 jobs 512 MiB\n")
+JOB_STOP = ("strata serve: conversation cache: the load of conv=abcd1234 stopped at 1073741824 of 3221225472 "
+            "payload bytes (not enough RAM for the next part); the entry stays on the SSD tier and the next "
+            "switch continues it\n")
+JOB_CONT = ("strata serve: conversation cache: continuing conv=abcd1234 from the SSD tier (1073741824 of "
+            "3221225472 payload bytes already in RAM; the load continues from there)\n")
+JOB_FAIL = ("strata serve: conversation cache: the load of conv=abcd1234 failed (session file: payload checksum "
+            "mismatch); the entry is dropped and the prompt is read again\n")
 
 
 class SsdTierLog(unittest.TestCase):
-    """The strata engine's own SSD-tier lines, through ConvCacheLog and the Monitor's view."""
+    """The strata engine's own conversation-cache lines, through ConvCacheLog and the Monitor's view."""
 
     def poll_lines(self, *lines):
         with tempfile.TemporaryDirectory() as d:
@@ -61,9 +68,23 @@ class SsdTierLog(unittest.TestCase):
         r = st["last_ssd_read"]
         self.assertEqual((r["tokens"], r["reused"]), (217860, 217855))
 
-    def test_queued_forced_taken_and_failed_count_on_their_own_lines(self):
-        st = self.poll_lines(FORCED, QUEUE, TAKEN, FAILED)
-        self.assertEqual((st["ssd_forced"], st["ssd_queued"], st["ssd_taken"], st["ssd_failed"]), (1, 1, 1, 1))
+    def test_a_failed_write_counts(self):
+        st = self.poll_lines(FAILED)
+        self.assertEqual(st["ssd_failed"], 1)
+
+    def test_the_legacy_crutch_lines_are_ignored(self):
+        # the writer queue, the forced spill and the writer take-back: no state for them any more
+        QUEUE = ("strata serve: conversation cache: queued 218011 tokens for the SSD tier (the RAM gates refused; "
+                 "on the SSD tier); the request does not wait for the disk\n")
+        FORCED = ("strata serve: conversation cache: RAM budget short for a 3125 MiB snapshot; capturing it for "
+                  "the SSD tier\n")
+        TAKEN = ("strata serve: conversation cache: took 217855 tokens back from the SSD writer, still in RAM, "
+                 "in 230.0 ms (this prompt starts with 217855 of them)\n")
+        st = self.poll_lines(QUEUE, FORCED, TAKEN)
+        self.assertNotIn("ssd_queued", st)
+        self.assertNotIn("ssd_taken", st)
+        self.assertNotIn("ssd_forced", st)
+        self.assertNotIn("refused", st)
 
     def test_the_adopted_count_feeds_the_card(self):
         ADOPT = ("strata serve: conversation cache: SSD tier in /mnt/strata/conversation-spill/fp-abc, up to 32768 MiB, "
@@ -74,27 +95,66 @@ class SsdTierLog(unittest.TestCase):
         self.assertEqual((st["ssd_count"], st["ssd_mib"]), (6, 18746))
 
     def test_the_tiers_line_feeds_the_stacked_bar(self):
-        TIER = ("strata serve: conversation cache: tiers: vram=4096 MiB, ram=3291 MiB (2 convs parked), "
-                "ssd=9376 MiB (3 on tier)\n")
         st = self.poll_lines(TIER)
         self.assertEqual((st["tiers_vram_mib"], st["tiers_ram_mib"], st["tiers_ram_convs"]), (4096, 3291, 2))
         self.assertEqual((st["tiers_ssd_mib"], st["tiers_ssd_convs"]), (9376, 3))
         self.assertIsNotNone(st["tiers_at"])
 
+    def test_the_mem_section_feeds_the_memory_state_card(self):
+        st = self.poll_lines(TIER)
+        mem = st["mem"]
+        self.assertIsNotNone(mem)
+        self.assertEqual(mem["vram_total"], 12884901888)
+        self.assertEqual(mem["vram_free"], 1073741824)
+        self.assertEqual(mem["weights"], 7087640576)
+        self.assertEqual(mem["experts"], 3221225472)
+        self.assertEqual(mem["kv_live"], 2147483648)
+        self.assertEqual(mem["ram_total"], 32212254720)
+        self.assertEqual(mem["ram_avail"], 7516192768)
+        self.assertEqual(mem["host_live"], 3623878656)
+        self.assertEqual(mem["parked"], 4294967296)
+        self.assertEqual((mem["loader_jobs"], mem["loader_mib"]), (1, 512))
+
+    def test_a_stopped_job_keeps_its_progress(self):
+        st = self.poll_lines(JOB_STOP)
+        job = st["jobs"]["abcd1234"]
+        self.assertEqual((job["state"], job["progress"], job["total"]), ("stopped", 1073741824, 3221225472))
+
+    def test_a_continuing_job_marks_the_resume(self):
+        st = self.poll_lines(JOB_STOP, JOB_CONT)
+        self.assertEqual(st["jobs"]["abcd1234"]["state"], "continuing")
+
+    def test_a_completed_read_clears_the_job(self):
+        DONE = ("strata serve: conversation cache: read 217520 tokens back from the SSD tier in 100.0 ms "
+                "(this prompt starts with 217515 of them); on SSD 1, 3125 MiB; conv=abcd1234\n")
+        st = self.poll_lines(JOB_STOP, DONE)
+        self.assertNotIn("abcd1234", st["jobs"])
+
+    def test_a_failed_job_is_recorded(self):
+        st = self.poll_lines(JOB_FAIL)
+        self.assertEqual(st["jobs"]["abcd1234"]["state"], "failed")
+
     def test_conversations_are_tracked_with_direction(self):
         PARK = ("strata serve: conversation cache: parked 217520 tokens in 12.0 ms; parked=1 bytes=3271557120 "
                 "evictions=0 snapshot_bytes=3271557120 reused_kv_bytes=0 conv=abcd1234\n")
-        SPILL = ("strata serve: conversation cache: spilled 217520 tokens to the SSD tier (the RAM gates refused; "
-                 "on the SSD tier) in 1266.3 ms; on SSD 1, 3125 MiB; size=3125 MiB conv=abcd1234\n")
-        READ = ("strata serve: conversation cache: read 217520 tokens back from the SSD tier in 1599.4 ms "
-                "(this prompt starts with 217515 of them); on SSD 1, 3125 MiB; conv=abcd1234\n")
+        SPILL2 = ("strata serve: conversation cache: spilled 217520 tokens to the SSD tier (the RAM gates refused; "
+                  "on the SSD tier) in 1266.3 ms; on SSD 1, 3125 MiB; size=3125 MiB conv=abcd1234\n")
+        READ2 = ("strata serve: conversation cache: read 217520 tokens back from the SSD tier in 1599.4 ms "
+                 "(this prompt starts with 217515 of them); on SSD 1, 3125 MiB; conv=abcd1234\n")
         st = self.poll_lines(PARK)
         self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("ram", "unload"))
         self.assertEqual(st["convs"]["abcd1234"]["mib"], 3271557120 >> 20)
-        st = self.poll_lines(SPILL)
+        st = self.poll_lines(SPILL2)
         self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["mib"]), ("ssd", 3125))
-        st = self.poll_lines(READ)
+        st = self.poll_lines(READ2)
         self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("live", "load"))
+
+    def test_a_ram_restore_updates_the_conversation_row(self):
+        RESTORED = ("strata serve: conversation cache: restored 217520 tokens (checkpoint) in 12.0 ms; "
+                    "parked=1 bytes=3271557120; conv=abcd1234\n")
+        st = self.poll_lines(RESTORED)
+        self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("live", "load"))
+        self.assertEqual(st["restores"], 1)
 
     def test_cache_op_tracks_loading_and_unloading(self):
         LOAD = "strata serve: conversation cache: loading conv=abcd1234 from the SSD tier\n"

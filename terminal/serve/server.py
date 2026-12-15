@@ -682,18 +682,9 @@ class ConvCacheLog:
     # the per-conversation tag and the per-entry size the engine appends (parking rework, monitor rows)
     CONV = re.compile(r"conv=([0-9a-f]{8})")
     SIZE_MIB = re.compile(r"; size=(\d+) MiB")
-    SSD_PREFIX = re.compile(r"conversation cache: restored a prefix of (\d+) of (\d+) tokens from the SSD tier")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
-    # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
-    # estimate's own error ("estimate").
-    SKIP = re.compile(r"conversation cache: (?:skip parking \((.*)\)|allocation failed; skip parking)")
-    REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
-               ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
-               ("below the", "short"), ("stage CUDA", "estimate"))
-    # The SSD tier (parking rework P1/P3): what the engine writes out when the RAM gates refuse a park ("spilled ...
-    # to the SSD tier"), reads back ("read ... back from the SSD tier"), queues to its background writer (P3: "queued ...
-    # for the SSD tier"), takes back while the writer still holds it, fails to write, and the tier's own start / stop line.
+    # The SSD tier (parking rework P1/P3): what the engine writes out ("spilled ... to the SSD tier"), reads
+    # back ("read ... back from the SSD tier"), and the tier's own start / stop line.
     SSD_ON = re.compile(r"conversation cache: SSD tier in .+?, up to (\d+) MiB")
     SSD_ADOPT = re.compile(r"kept across restarts: (\d+) conversations adopted from the last run, (\d+) MiB")
     SSD_OFF = re.compile(r"conversation cache: no SSD tier: ")
@@ -701,16 +692,20 @@ class ConvCacheLog:
                            r"on SSD (\d+), (\d+) MiB")
     SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier in ([\d.]+) ms "
                           r"\(this prompt starts with (\d+) of them\); on SSD (\d+), (\d+) MiB")
-    SSD_QUEUE = re.compile(r"conversation cache: queued (\d+) tokens for the SSD tier \((.*)\); "
-                           r"the request does not wait for the disk")
-    SSD_FORCED = re.compile(r"conversation cache: (?:RAM budget short|physical RAM admission short)")
-    SSD_TAKEN = re.compile(r"conversation cache: took (\d+) tokens back from the SSD writer")
     # the live cache states: one line each way, lit until the matching completion line (or 20 s)
     LOADING = re.compile(r"conversation cache: loading conv=([0-9a-f]{8}) from the SSD tier")
     UNLOADING = re.compile(r"conversation cache: unloading conv=([0-9a-f]{8}) to the SSD tier")
-    # the per-request tier line (the monitor's three-colour bar): where the retained state lives right now
+    # the per-request tier line (the monitor's Memory State card): where the retained state lives right now,
+    # and the whole picture of the two memories (docs/MONITOR_IDEMPOTENT_PLAN.md)
     TIERS = re.compile(r"conversation cache: tiers: vram=(\d+) MiB, ram=(\d+) MiB \((\d+) convs parked\), "
                        r"ssd=(\d+) MiB \((\d+) on tier\)")
+    MEM = re.compile(r"mem: vram_total=(\d+) vram_free=(\d+) weights=(\d+) experts=(\d+) kv_live=(\d+), "
+                     r"ram_total=(\d+) ram_avail=(\d+) host_live=(\d+) parked=(\d+) loader=(\d+) jobs (\d+) MiB")
+    # the idempotent mode's loader jobs (docs/IDEMPOTENT_CACHE_MODE.md): a load stopped at a K/V layer boundary
+    # (it continues on the next switch), a resumed load, a failed one (the entry dropped, the prompt read again)
+    JOB_STOP = re.compile(r"the load of conv=([0-9a-f]{8}) stopped at (\d+) of (\d+) payload bytes")
+    JOB_CONT = re.compile(r"continuing conv=([0-9a-f]{8}) from the SSD tier \((\d+) of (\d+) payload bytes")
+    JOB_FAIL = re.compile(r"the load of conv=([0-9a-f]{8}) failed")
     SSD_FAILED = re.compile(r"conversation cache: could not spill (\d+) tokens")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
@@ -731,13 +726,14 @@ class ConvCacheLog:
     def reset(self):
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+                      "last_tokens": None, "last_at": None,
                       "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0,
                       "ssd_on": False, "ssd_cap_mib": 0, "ssd_count": 0, "ssd_mib": 0.0, "ssd_writes": 0, "ssd_reads": 0,
-                      "ssd_queued": 0, "ssd_forced": 0, "ssd_taken": 0, "ssd_failed": 0,
+                      "ssd_failed": 0,
                       "last_ssd_write": None, "last_ssd_read": None,
                       "tiers_vram_mib": None, "tiers_ram_mib": None, "tiers_ram_convs": None,
                       "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None, "convs": {},
+                      "mem": None, "jobs": {},
                       "cache_op": None}
 
     def poll(self, path, start) -> dict:
@@ -745,11 +741,15 @@ class ConvCacheLog:
         time: a second one moved `pos` between the size check and the seek and raised ValueError (negative seek)."""
         with self.lock:
             st = self._poll(path, start)
-            st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
             st["convs"] = {k: dict(v) for k, v in st["convs"].items()}
+            st["jobs"] = {k: dict(v) for k, v in st["jobs"].items()}
             cop = st["cache_op"]
             if cop and time.time() - cop.get("at", 0) > 20:   # a move whose completion line never arrived
                 st["cache_op"] = None
+            now = time.time()
+            # a failed job's chip fades: the entry is dropped, the prompt is read again - nothing continues it
+            st["jobs"] = {k: v for k, v in st["jobs"].items()
+                          if not (v.get("state") == "failed" and now - v.get("at", 0) > 60)}
             return st
 
     def _conv(self, line: str, tokens: int, where: str, event: str, mib=None, now=None) -> None:
@@ -758,12 +758,6 @@ class ConvCacheLog:
             return
         self.state["cache_op"] = None   # a completion line ends whatever the move was
         self.state["convs"][m.group(1)] = {"tokens": tokens, "mib": mib, "where": where, "event": event, "at": now}
-
-    def _refused(self, reason: str) -> None:
-        st = self.state
-        st["refused"][reason] = st["refused"].get(reason, 0) + 1
-        st["refused_total"] += 1
-        st["last_refused"] = reason
 
     def _ink_line(self, line: str, now: float) -> None:
         """One line of strata-inkling's serve loop (see INK_*): the same card, the same counters."""
@@ -786,7 +780,6 @@ class ConvCacheLog:
             st["evictions"] += 1
             return
         if self.INK_NOFIT.search(line):
-            self._refused("budget")
             return
         m = self.INK_DISK_ON.search(line)
         if m:
@@ -844,6 +837,14 @@ class ConvCacheLog:
                 st = self.state
                 st["cache_op"] = {"op": "unloading", "conv": m.group(1), "at": now}
                 continue
+            mm = self.MEM.search(line)
+            if mm:
+                st = self.state
+                st["mem"] = {"vram_total": int(mm.group(1)), "vram_free": int(mm.group(2)),
+                             "weights": int(mm.group(3)), "experts": int(mm.group(4)), "kv_live": int(mm.group(5)),
+                             "ram_total": int(mm.group(6)), "ram_avail": int(mm.group(7)),
+                             "host_live": int(mm.group(8)), "parked": int(mm.group(9)),
+                             "loader_jobs": int(mm.group(10)), "loader_mib": int(mm.group(11))}
             m = self.TIERS.search(line)
             if m:
                 st = self.state
@@ -876,25 +877,28 @@ class ConvCacheLog:
                 st = self.state
                 st["ssd_reads"] += 1
                 self._conv(line, int(m.group(1)), "live", "load", None, now)
+                if (cm := self.CONV.search(line)):
+                    st["jobs"].pop(cm.group(1), None)   # a completed load: its job is gone
                 st["ssd_count"], st["ssd_mib"] = int(m.group(4)), int(m.group(5))
                 st["last_ssd_read"] = {"tokens": int(m.group(1)), "ms": float(m.group(2)),
                                        "reused": int(m.group(3)), "at": now}
                 continue
-            m = self.SSD_QUEUE.search(line)
+            m = self.JOB_STOP.search(line)
             if m:
-                self.state["ssd_queued"] += 1
+                st = self.state
+                st["jobs"][m.group(1)] = {"progress": int(m.group(2)), "total": int(m.group(3)),
+                                          "state": "stopped", "at": now}
                 continue
-            m = self.SSD_TAKEN.search(line)
+            m = self.JOB_CONT.search(line)
             if m:
-                self.state["ssd_taken"] += 1
-                self._conv(line, int(m.group(1)), "live", "load", None, now)
+                st = self.state
+                st["jobs"][m.group(1)] = {"progress": int(m.group(2)), "total": int(m.group(3)),
+                                          "state": "continuing", "at": now}
                 continue
-            m = self.SSD_PREFIX.search(line)
+            m = self.JOB_FAIL.search(line)
             if m:
-                self._conv(line, int(m.group(1)), "live", "load", None, now)
-                continue
-            if self.SSD_FORCED.search(line):
-                self.state["ssd_forced"] += 1
+                st = self.state
+                st["jobs"][m.group(1)] = {"state": "failed", "at": now}
                 continue
             m = self.SSD_FAILED.search(line)
             if m:
@@ -912,20 +916,14 @@ class ConvCacheLog:
                 if m.group(1) == "parked":
                     self._conv(line, int(m.group(2)), "ram", "unload",
                                (int(m.group(6)) >> 20) if m.group(6) else None, now)
-                else:
-                    self._refused("put")
+                elif m.group(1) == "restored":
+                    self._conv(line, int(m.group(2)), "live", "load", None, now)
+                    if (cm := self.CONV.search(line)):
+                        st["jobs"].pop(cm.group(1), None)   # the conversation is back: no job for it
                 continue
             m = self.DROPPED.search(line)
             if m:
                 self.state["parked"] = int(m.group(1))
-                continue
-            m = self.SKIP.search(line)
-            if m:
-                text = m.group(1)
-                if text is None:
-                    self._refused("alloc")
-                else:
-                    self._refused(next((r for k, r in self.REASONS if k in text), "estimate" if text else "other"))
         return dict(self.state)
 
 

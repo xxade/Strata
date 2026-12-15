@@ -406,23 +406,7 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") {
-    renderConvCache(m.conversation_cache); renderTiers(m.conversation_cache); renderConvs(m.conversation_cache);
-    const cop = m.conversation_cache ? m.conversation_cache.cache_op : null;
-    for (const b of document.querySelectorAll("#state-badges .st-badge[data-s='restoring'], #state-badges .st-badge[data-s='unloading']"))
-      b.classList.toggle("on", !!cop && cop.op === (b.dataset.s === "restoring" ? "loading" : "unloading"));
-    const progEl = $("state-progress");
-    if (cop) {
-      const conv = m.conversation_cache.convs ? m.conversation_cache.convs[cop.conv] : null;
-      $("state-label").textContent = (cop.op === "loading" ? "Restoring" : "Unloading") + " conversation " + cop.conv;
-      $("state-detail").textContent = conv && conv.mib ? `${conv.mib >= 1024 ? (conv.mib / 1024).toFixed(1) + " GiB" : Math.round(conv.mib) + " MiB"} ${cop.op === "loading" ? "from SSD" : "to SSD"}` : "";
-      progEl.classList.add("indeterminate");
-      progEl.dataset.tone = cop.op === "loading" ? "info" : "warn";
-      $("state-bar").style.width = "";   // the animated CSS width wins over the inline percent
-    } else {
-      progEl.classList.remove("indeterminate");
-    }
-  }
+  if (tab === "monitor") renderMemoryState(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -433,72 +417,86 @@ function since(t) {
   const s = Math.max(0, Date.now() / 1000 - t);
   return s < 60 ? "just now" : s < 3600 ? `${fmt(s / 60)} min ago` : `${fmt(s / 3600, 1)} h ago`;
 }
-function renderConvCache(c) {
-  $("cc-card").hidden = !c;
-  if (!c) return;                                  // an older server
-  const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
-  $("cc-bars").hidden = !c.enabled;
-  if (c.enabled) {
-    $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
-    $("cc-slots-bar").style.width = pct(c.parked, c.slots);
-    const budget = c.budget_mib * 1048576;
-    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
-    $("cc-mem-bar").style.width = pct(c.bytes, budget);
-  }
-  $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
-  const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
-  const event = c.last_event ? `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
-  facts($("cc-facts"), [
-    ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
-    ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}${c.ssd_writes ? ` · ${fmt(c.ssd_writes)} to SSD` : ""}` : null],
-    ["Last switch", c.enabled ? event : null],
-    ["SSD tier", c.ssd_on ? `${fmt(c.ssd_count || 0)} on disk, ${gb((c.ssd_mib || 0) * 1048576)}${c.ssd_cap_mib ? ` of ${gb(c.ssd_cap_mib * 1048576)} GB` : ""}` : null],
-    ["Last disk write", c.last_ssd_write ? `${fmt(c.last_ssd_write.tokens)} tokens in ${(c.last_ssd_write.ms / 1000).toFixed(1)} s, ${since(c.last_ssd_write.at)}` : null],
-    ["Last disk read", c.last_ssd_read ? `${fmt(c.last_ssd_read.tokens)} tokens back in ${(c.last_ssd_read.ms / 1000).toFixed(1)} s, ${since(c.last_ssd_read.at)}` : null],
-  ]);
-  $("cc-note").textContent = (c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).")
-    + (c.ssd_on ? " A conversation too big for the RAM budget is written to the SSD tier instead of being dropped, and comes back in seconds." : "");
+// Memory State (docs/MONITOR_IDEMPOTENT_PLAN.md): the two memories as stacked bars - what the weights (red) and
+// the expert cache hold, the active dialog's K/V (green), the parked cache (blue), the preloads (yellow) - and
+// the dialog list with where each one lives, a paused preload showing its true split (loaded / still on SSD).
+function memBar(el, segs, total) {
+  el.innerHTML = segs.filter((s) => s.v > 0).map((s) =>
+    `<div class="mem-seg mem-seg--${s.k}" style="width:${total ? (100 * s.v) / total : 0}%" title="${s.t}: ${gb(s.v)}"></div>`).join("");
 }
-
-function renderTiers(c) {
-  const card = $("tiers-card");
-  if (!c || c.tiers_vram_mib == null) { card.hidden = true; return; }   // an older engine or server
+function renderMemoryState(c) {
+  const card = $("mem-card");
+  if (!c || !c.mem) { card.hidden = true; return; }   // an older engine or server
   card.hidden = false;
-  const v = c.tiers_vram_mib, r = c.tiers_ram_mib, s = c.tiers_ssd_mib;
-  const total = v + r + s;
-  const pct = (x) => (total ? `${(100 * x) / total}%` : "0%");
-  $("tiers-vram").style.width = pct(v);
-  $("tiers-ram").style.width = pct(r);
-  $("tiers-ssd").style.width = pct(s);
-  $("tiers-sum").textContent = total ? `${gb(total * 1048576)} across the three tiers` : "nothing retained yet";
-  facts($("tiers-facts"), [
-    ["VRAM (live K/V)", `${gb(v * 1048576)} resident on the GPU`],
-    ["RAM", `${gb(r * 1048576)} (${fmt(c.tiers_ram_convs || 0)} conversations parked + host K/V copies)`],
-    ["SSD", `${gb(s * 1048576)} (${fmt(c.tiers_ssd_convs || 0)} on the tier)`],
-  ]);
+  const m = c.mem;
+  $("mem-sum").textContent = [
+    c.ssd_on ? `${fmt(c.ssd_count || 0)} dialogs on SSD` : null,
+    c.parked ? `${fmt(c.parked)} parked` : null,
+    m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
+  ].filter(Boolean).join(" · ");
+  // VRAM: weights + expert cache + the active dialog's KV + free
+  const v_used = Math.max(0, m.vram_total - m.vram_free);
+  memBar($("mem-vram-bar"), [
+    {k: "weights", v: m.weights, t: "weights"},
+    {k: "experts", v: m.experts, t: "expert cache"},
+    {k: "live", v: m.kv_live, t: "active dialog K/V"},
+    {k: "free", v: Math.max(0, m.vram_total - m.weights - m.experts - m.kv_live), t: "free"},
+  ], m.vram_total || 1);
+  $("mem-vram-text").textContent = `${gb(v_used)} / ${gb(m.vram_total)}`;
+  // RAM: the live dialog's host copy + the parked cache + the preloads + everything else + free
+  const cached = m.host_live + m.parked + m.loader_mib * 1048576;
+  memBar($("mem-ram-bar"), [
+    {k: "live", v: m.host_live, t: "active dialog host copy"},
+    {k: "cache", v: m.parked, t: "parked conversations"},
+    {k: "preload", v: m.loader_mib * 1048576, t: "preloads (loader jobs)"},
+    {k: "other", v: Math.max(0, m.ram_total - m.ram_avail - cached), t: "everything else"},
+    {k: "free", v: m.ram_avail, t: "available"},
+  ], m.ram_total || 1);
+  $("mem-ram-text").textContent = `${gb(m.ram_total - m.ram_avail)} / ${gb(m.ram_total)}`;
+  $("mem-legend").innerHTML = [
+    ["live", "active dialog"], ["cache", "parked cache"], ["preload", "preload"],
+    ["weights", "weights"], ["experts", "expert cache"], ["other", "other"], ["free", "free"],
+  ].map(([k, t]) => `<span class="mem-legend__item"><span class="mem-seg mem-seg--${k}"></span>${t}</span>`).join("");
+  renderMemConvs(c);
 }
 
-function renderConvs(c) {
-  const list = $("conv-list");
+function renderMemConvs(c) {
+  const list = $("mem-convs");
   const convs = Object.entries(c && c.convs ? c.convs : {});
-  if (!convs.length) { list.innerHTML = ""; return; }
+  const jobs = (c && c.jobs) || {};
+  if (!convs.length && !Object.keys(jobs).length) { list.innerHTML = ""; return; }
   convs.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
   const kv_total = (c.tiers_vram_mib || 0) + (c.tiers_ram_mib || 0);
   const live_vram = kv_total ? (c.tiers_vram_mib || 0) / kv_total : 0.6;
   list.innerHTML = convs.slice(0, 8).map(([id, v]) => {
-    const segs = v.where === "ram" ? { ram: 100 } : v.where === "ssd" ? { ssd: 100 }
-      : { vram: Math.round(100 * live_vram), ram: 100 - Math.round(100 * live_vram) };
+    const job = jobs[id];
+    // where it lives, by share: a paused preload splits ram (loaded) | ssd (the rest); a live dialog its KV split
+    let segs;
+    if (job && job.state === "stopped" && job.total) {
+      const done = Math.round((100 * job.progress) / job.total);
+      segs = { ram: done, ssd: 100 - done };
+    } else if (v.where === "ram") {
+      segs = { ram: 100 };
+    } else if (v.where === "ssd") {
+      segs = { ssd: 100 };
+    } else {
+      segs = { vram: Math.round(100 * live_vram), ram: 100 - Math.round(100 * live_vram) };
+    }
     const bar = ["vram", "ram", "ssd"].filter((k) => segs[k]).map((k) => `<div class="tier-seg tier-${k}" style="width:${segs[k]}%"></div>`).join("");
-    const live2 = c.cache_op && c.cache_op.conv === id ? c.cache_op : null;
-    const chip = live2
-      ? (live2.op === "loading" ? `<span class="conv-chip load">&#10227; restoring&hellip;</span>`
-                                : `<span class="conv-chip unload">&#10227; unloading&hellip;</span>`)
-      : v.event === "load"
-        ? `<span class="conv-chip load">&#11015; loaded ${since(v.at)}</span>`
-        : `<span class="conv-chip unload">&#11014; unloaded ${since(v.at)}</span>`;
+    let chip;
+    if (job && job.state === "stopped") {
+      chip = `<span class="conv-chip preload">&#10227; preload ${gb(job.progress)} / ${gb(job.total)} — continues on the next switch</span>`;
+    } else if (job && job.state === "continuing" || (c.cache_op && c.cache_op.conv === id && c.cache_op.op === "loading")) {
+      chip = `<span class="conv-chip load">&#10227; loading&hellip;</span>`;
+    } else if (job && job.state === "failed") {
+      chip = `<span class="conv-chip failed">&#10007; load failed — the entry is dropped</span>`;
+    } else if (c.cache_op && c.cache_op.conv === id && c.cache_op.op === "unloading") {
+      chip = `<span class="conv-chip unload">&#11014; unloading&hellip;</span>`;
+    } else if (v.event === "load") {
+      chip = `<span class="conv-chip load">&#11015; loaded ${since(v.at)}</span>`;
+    } else {
+      chip = `<span class="conv-chip unload">&#11014; unloaded ${since(v.at)}</span>`;
+    }
     const size = v.mib ? ` &middot; ${gb(v.mib * 1048576)}` : "";
     return `<div class="conv-row"><span class="conv-id">${id}</span><span class="conv-tok">${fmt(v.tokens || 0)} tokens${size}</span>` +
       `<div class="conv-bar">${bar}</div>${chip}</div>`;

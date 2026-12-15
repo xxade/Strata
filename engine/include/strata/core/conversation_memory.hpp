@@ -45,6 +45,7 @@ struct HostMemoryReading {
     uint64_t available = 0;
     MemorySource source = MemorySource::meminfo;
     uint64_t limit = 0;
+    uint64_t total = 0;           ///< the machine's physical RAM (MemTotal / ullTotalPhys / hw.memsize), whatever the cap
     uint64_t current = 0;        ///< memory.current (meminfo: MemTotal - MemAvailable), before the credit
     uint64_t credit = 0;         ///< the clean inactive file cache counted as reclaimable (0 for meminfo)
     uint64_t mem_available = 0;

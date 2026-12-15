@@ -58,8 +58,6 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-badge--generating{background:var(--st-accent-tint);color:var(--st-accent-text);border-color:transparent}
 .st-badge--queued{background:var(--st-warn-tint);color:var(--st-warn-text);border-color:transparent}
 .st-badge--error{background:var(--st-danger-tint);color:var(--st-danger-text);border-color:transparent}
-.st-badge--restoring{background:var(--st-warn-tint);color:var(--st-warn-text);border-color:transparent}
-.st-badge--unloading{background:var(--st-info-tint);color:var(--st-info-text);border-color:transparent}
 
 /* chat */
 .st-msg{display:flex;flex-direction:column;gap:6px;max-width:720px}
@@ -135,6 +133,24 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .tier-vram { background: #2dd4a7; }
 .tier-ram { background: #4aa3ff; }
 .tier-ssd { background: #f5a623; }
+
+/* The Memory State card: the two memories as stacked bars by category (docs/MONITOR_IDEMPOTENT_PLAN.md) */
+.mem-tier { margin: 8px 0 2px; }
+.mem-tier__head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+.mem-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: rgba(128, 128, 128, 0.18); }
+.mem-seg { height: 100%; transition: width 0.4s ease; }
+.mem-seg--live { background: #2dd4a7; }
+.mem-seg--cache { background: #4aa3ff; }
+.mem-seg--preload { background: #ffd23f; }
+.mem-seg--weights { background: #e5484d; }
+.mem-seg--experts { background: #8a8f98; }
+.mem-seg--other { background: #5a5f68; }
+.mem-seg--free { background: rgba(128, 128, 128, 0.18); }
+.mem-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 8px 0 2px; font-size: 11px; opacity: 0.85; }
+.mem-legend__item { display: inline-flex; align-items: center; gap: 5px; }
+.mem-legend__item .mem-seg { width: 10px; height: 10px; border-radius: 3px; }
+.conv-chip.preload { background: rgba(255, 210, 63, 0.16); color: #ffd23f; }
+.conv-chip.failed { background: rgba(229, 72, 77, 0.16); color: #e5484d; }
 
 /* The per-conversation rows: one three-colour bar each, plus a direction chip (loaded / unloaded) */
 .conv-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }

@@ -15402,9 +15402,15 @@ int main(int argc, char** argv) {
         };
         // P1 (docs/PARKING_REWORK_PLAN.md): whether a park the RAM gates refuse may still land on the SSD tier.
         // The cost rule is the tier's own (SpillCost::worth); the stage check mirrors spill_ready's.
-        // The monitor's tier bar: where the retained conversation state lives right now - the live session's
-        // K/V resident on the GPU (VRAM), the parked snapshots plus the streamed states' host copies (RAM), and
-        // the SSD tier.  One line per request, read by the Control's Conversation cache card.
+        // The idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md): per-conversation resumable load
+        // jobs for the SSD-tier restore below.  A job outlives any single request - a load that stopped at a K/V
+        // layer boundary continues from there on the next switch - so the loader lives in the serve scope.
+        strata::core::ConversationLoader conv_loader;
+        // The monitor's Memory State card (docs/MONITOR_IDEMPOTENT_PLAN.md): where the retained conversation state
+        // lives right now - the live session's K/V resident on the GPU (VRAM), the parked snapshots plus the
+        // streamed states' host copies (RAM), and the SSD tier - with the whole picture of the two memories:
+        // weights, expert cache, the live dialog's KV, the loader's jobs.  One line per request, read by the
+        // Control's monitor.
         auto log_tiers = [&] {
             // the resident KV window on the GPU: resident cells per QSA layer x layers x bytes per cell
             // (INT8: K+V one byte a value, FP16 scales a 64 values); 0 resident (nothing streamed): the elastic pools
@@ -15416,19 +15422,33 @@ int main(int argc, char** argv) {
                                 : strata::core::qsa_kv_elastic_mapped_bytes();
             const uint64_t ram = conversations.bytes() + strata::core::qsa_kv_host_bytes();
             const uint64_t ssd = spill.bytes();
-            std::fprintf(stderr, "strata serve: conversation cache: tiers: vram=%llu MiB, ram=%llu MiB (%zu convs parked), ssd=%llu MiB (%zu on tier)\n",
+            // the Memory State section (bytes): the VRAM the weights and the expert cache hold, the KV the live
+            // dialog holds; the machine RAM, the live dialog's host copy, the parked snapshots, the loader's jobs
+            uint64_t weights = 0, experts = 0;
+            for (const auto& st : stages) {
+                weights += st->arena_bytes;
+                experts += (uint64_t) std::max<int64_t>(0, st->cache.bytes());
+            }
+            uint64_t vram_total = 0, vram_free = 0;
+            if (cudaMemGetInfo(&vram_free, &vram_total) != cudaSuccess) { vram_total = vram_free = 0; cudaGetLastError(); }
+            const auto mem_ms = strata::core::sample_host_memory();
+            std::fprintf(stderr, "strata serve: conversation cache: tiers: vram=%llu MiB, ram=%llu MiB (%zu convs parked), ssd=%llu MiB (%zu on tier), "
+                                 "mem: vram_total=%llu vram_free=%llu weights=%llu experts=%llu kv_live=%llu, "
+                                 "ram_total=%llu ram_avail=%llu host_live=%llu parked=%llu loader=%zu jobs %llu MiB\n",
                          (unsigned long long) (vram >> 20), (unsigned long long) (ram >> 20), conversations.size(),
-                         (unsigned long long) (ssd >> 20), spill.size());
+                         (unsigned long long) (ssd >> 20), spill.size(),
+                         (unsigned long long) vram_total, (unsigned long long) vram_free,
+                         (unsigned long long) weights, (unsigned long long) experts, (unsigned long long) vram,
+                         (unsigned long long) (mem_ms ? mem_ms->total : 0), (unsigned long long) (mem_ms ? mem_ms->available : 0),
+                         (unsigned long long) strata::core::qsa_kv_host_bytes(),
+                         (unsigned long long) conversations.bytes(), conv_loader.jobs(),
+                         (unsigned long long) (conv_loader.held_bytes() >> 20));
         };
         auto spill_worth = [&](size_t tokens, uint64_t bytes) -> bool {
             if (!spill.enabled() || !stages.empty()) return false;
             std::lock_guard<std::mutex> lk(spill_cost_mu);
             return spill_cost.worth((int64_t) tokens, bytes);
         };
-        // The idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md): per-conversation resumable load
-        // jobs for the SSD-tier restore below.  A job outlives any single request - a load that stopped at a K/V
-        // layer boundary continues from there on the next switch - so the loader lives in the serve scope.
-        strata::core::ConversationLoader conv_loader;
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
@@ -21668,6 +21688,12 @@ int main(int argc, char** argv) {
                                         std::optional<uint64_t>(mem5->available), sp_entry->bytes, floor))
                                     conversations.make_room(sp_entry->bytes, 0);
                             }
+                            const size_t resume_bytes = conv_loader.progress_bytes(sp_entry->file.string());
+                            if (resume_bytes > 0)
+                                std::fprintf(stderr, "strata serve: conversation cache: continuing conv=%08llx from the SSD tier "
+                                                     "(%llu of %llu payload bytes already in RAM; the load continues from there)\n",
+                                             (unsigned long long) conv_short_id(ids),
+                                             (unsigned long long) resume_bytes, (unsigned long long) sp_bytes);
                             const auto outcome = conv_loader.load(sp_entry->file.string(), *spill_id, limits, image, why);
                             if (outcome == strata::core::ConversationLoader::Outcome::Loaded) {
                                 from_ssd = true;
@@ -22298,10 +22324,10 @@ int main(int argc, char** argv) {
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
+                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu; conv=%08llx\n",
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes());
+                             conversations.size(), conversations.bytes(), (unsigned long long) conv_short_id(live));
             }
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {

@@ -131,8 +131,6 @@
             <span class="st-badge st-badge--generating" data-s="generating">Generating</span>
             <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
             <span class="st-badge st-badge--error" data-s="error">Error</span>
-            <span class="st-badge st-badge--restoring" data-s="restoring">Restoring</span>
-            <span class="st-badge st-badge--unloading" data-s="unloading">Unloading</span>
           </span>
         </div>
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
@@ -141,6 +139,21 @@
 
       <div class="metrics" id="metrics">
         <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
+      </div>
+
+      <div class="st-card mem-card" id="mem-card" hidden>
+        <div class="req-head"><span class="card-title">Memory State</span><span class="muted small" id="mem-sum"></span></div>
+        <div class="mem-tier">
+          <div class="mem-tier__head"><span>VRAM</span><span class="muted small" id="mem-vram-text"></span></div>
+          <div class="mem-bar" id="mem-vram-bar"></div>
+        </div>
+        <div class="mem-tier">
+          <div class="mem-tier__head"><span>RAM</span><span class="muted small" id="mem-ram-text"></span></div>
+          <div class="mem-bar" id="mem-ram-bar"></div>
+        </div>
+        <div class="mem-legend" id="mem-legend"></div>
+        <div class="conv-list" id="mem-convs"></div>
+        <p class="muted small" id="mem-note">Where the conversations live: the active dialog's K/V (green), the parked cache (blue), the preloads in flight or paused at a layer boundary (yellow), the weights (red), the SSD tier's dialogs below. Updated per request.</p>
       </div>
 
       <div class="monitor-row">
@@ -186,30 +199,6 @@
           </div>
           <p class="muted req-totals" id="req-totals"></p>
         </div>
-      </div>
-
-      <div class="st-card cc-card" id="cc-card">
-        <div class="req-head"><span class="card-title">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
-        <div class="cc-bars" id="cc-bars" hidden>
-          <div><div class="bar-row"><span>Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
-            <div class="st-progress"><div class="st-progress__bar" id="cc-slots-bar" style="width:0%"></div></div></div>
-          <div><div class="bar-row"><span>Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
-            <div class="st-progress"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div></div></div>
-        </div>
-        <dl class="facts" id="cc-facts"></dl>
-        <p class="muted small cc-note" id="cc-note"></p>
-      </div>
-
-      <div class="st-card tiers-card" id="tiers-card" hidden>
-        <div class="req-head"><span class="card-title">Conversation tiers</span><span class="muted small" id="tiers-sum"></span></div>
-        <div class="tier-bar" id="tiers-bar">
-          <div class="tier-seg tier-vram" id="tiers-vram" style="width:0%"></div>
-          <div class="tier-seg tier-ram" id="tiers-ram" style="width:0%"></div>
-          <div class="tier-seg tier-ssd" id="tiers-ssd" style="width:0%"></div>
-        </div>
-        <dl class="facts" id="tiers-facts"></dl>
-        <div class="conv-list" id="conv-list"></div>
-        <p class="muted small" id="tiers-note">Where the retained conversation state lives: the live session's K/V resident on the GPU, parked snapshots and host K/V copies in RAM, the SSD tier. Updated per request.</p>
       </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>
