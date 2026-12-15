@@ -143,17 +143,9 @@
 
       <div class="st-card mem-card" id="mem-card" hidden>
         <div class="req-head"><span class="card-title">Memory State</span><span class="muted small" id="mem-sum"></span></div>
-        <div class="mem-tier">
-          <div class="mem-tier__head"><span>VRAM</span><span class="muted small" id="mem-vram-text"></span></div>
-          <div class="mem-bar" id="mem-vram-bar"></div>
-        </div>
-        <div class="mem-tier">
-          <div class="mem-tier__head"><span>RAM</span><span class="muted small" id="mem-ram-text"></span></div>
-          <div class="mem-bar" id="mem-ram-bar"></div>
-        </div>
-        <div class="mem-legend" id="mem-legend"></div>
+        <div class="mem-legend" id="mem-loc-legend"></div>
         <div class="conv-list" id="mem-convs"></div>
-        <p class="muted small" id="mem-note">Where the conversations live: the active dialog's K/V (green), the parked cache (blue), the preloads in flight or paused at a layer boundary (yellow), the weights (red), the SSD tier's dialogs below. Updated per request.</p>
+        <p class="muted small" id="mem-note">Where the conversations live: the active dialog (green), parked in RAM (blue), on the SSD tier (orange). A preload paused at a layer boundary shows its split: loaded (blue) and still on SSD (orange). Updated per request.</p>
       </div>
 
       <div class="monitor-row">

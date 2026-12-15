@@ -187,6 +187,25 @@ $("metrics").innerHTML = METRICS.map((m) => `
       <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
       stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>`}</div></div>`).join("");
 
+// The Memory mini-block (docs/MONITOR_IDEMPOTENT_PLAN.md): the VRAM and RAM bars in the top metrics row, next to
+// Disk read.  Each bar has its own legend; the VRAM bar's width is proportional to the machine's RAM (RAM = 100%).
+$("metrics").insertAdjacentHTML("beforeend", `
+  <div class="st-card metric-card mem-metric" id="mem-metric" hidden><div class="st-metric">
+    <span class="st-metric__label">${icon("layers", "st-icon st-icon--sm")}Memory</span>
+    <div class="mem-metric__rows">
+      <div class="mem-row">
+        <div class="mem-row__head"><span>VRAM</span><span class="muted small" id="mem-vram-text"></span></div>
+        <div class="mem-row__wrap" id="mem-vram-wrap"><div class="mem-bar" id="mem-vram-bar"></div></div>
+        <div class="mem-legend" id="mem-vram-legend"></div>
+      </div>
+      <div class="mem-row">
+        <div class="mem-row__head"><span>RAM</span><span class="muted small" id="mem-ram-text"></span></div>
+        <div class="mem-row__wrap"><div class="mem-bar" id="mem-ram-bar"></div></div>
+        <div class="mem-legend" id="mem-ram-legend"></div>
+      </div>
+    </div>
+  </div></div>`);
+
 function spark(id, values, max) {
   const svg = $(id);
   const v = (values || []).map((x) => (x == null ? 0 : x));
@@ -424,19 +443,18 @@ function memBar(el, segs, total) {
   el.innerHTML = segs.filter((s) => s.v > 0).map((s) =>
     `<div class="mem-seg mem-seg--${s.k}" style="width:${total ? (100 * s.v) / total : 0}%" title="${s.t}: ${gb(s.v)}"></div>`).join("");
 }
-function renderMemoryState(c) {
-  const card = $("mem-card");
-  if (!c || !c.mem) { card.hidden = true; return; }   // an older engine or server
-  card.hidden = false;
-  const m = c.mem;
-  $("mem-sum").textContent = [
-    c.ssd_on ? `${fmt(c.ssd_count || 0)} dialogs on SSD` : null,
-    c.parked ? `${fmt(c.parked)} parked` : null,
-    m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
-  ].filter(Boolean).join(" · ");
-  // VRAM: the model's weights (the dense arena + the expert arena - where this engine keeps the expert weights),
-  // the active dialog's KV, the residual (drafter, session, activations) and the true free
-  const v_used = Math.max(0, m.vram_total - m.vram_free);
+function memLegend(items) {   // items: [css class, label]
+  return items.map(([cls, t]) => `<span class="mem-legend__item"><span class="${cls}"></span>${t}</span>`).join("");
+}
+
+// The top mini-block: the VRAM and RAM bars, each with its own legend.  The VRAM bar's width is proportional to
+// the machine's RAM (RAM = 100% of the row), so the two memories are comparable at a glance.
+function renderMemoryBars(m) {
+  const metric = $("mem-metric");
+  if (!m) { metric.hidden = true; return; }   // an older engine or server
+  metric.hidden = false;
+  // VRAM: the model's weights (the dense arena + the expert arena - where this engine keeps the expert weights,
+  // crimson, first), the active dialog's KV, the residual (drafter, session, activations) and the true free
   const vram_other = Math.max(0, m.vram_total - m.weights - m.experts - m.kv_live - m.vram_free);
   memBar($("mem-vram-bar"), [
     {k: "weights", v: m.weights + m.experts, t: `weights (dense ${gb(m.weights)} + expert arena ${gb(m.experts)})`},
@@ -444,7 +462,12 @@ function renderMemoryState(c) {
     {k: "other", v: vram_other, t: "drafter, session state, activations"},
     {k: "free", v: m.vram_free, t: "free"},
   ], m.vram_total || 1);
-  $("mem-vram-text").textContent = `${gb(v_used)} / ${gb(m.vram_total)}`;
+  $("mem-vram-wrap").style.width = m.ram_total ? `${Math.min(100, (100 * m.vram_total) / m.ram_total)}%` : "100%";
+  $("mem-vram-text").textContent = `${gb(Math.max(0, m.vram_total - m.vram_free))} / ${gb(m.vram_total)}`;
+  $("mem-vram-legend").innerHTML = memLegend([
+    ["mem-seg mem-seg--weights", "weights"], ["mem-seg mem-seg--live", "dialog"],
+    ["mem-seg mem-seg--other", "other"], ["mem-seg mem-seg--free", "free"],
+  ]);
   // RAM: the live dialog's host copy + the parked cache + the preloads + everything else + free
   const cached = m.host_live + m.parked + m.loader_mib * 1048576;
   memBar($("mem-ram-bar"), [
@@ -455,10 +478,31 @@ function renderMemoryState(c) {
     {k: "free", v: m.ram_avail, t: "available"},
   ], m.ram_total || 1);
   $("mem-ram-text").textContent = `${gb(m.ram_total - m.ram_avail)} / ${gb(m.ram_total)}`;
-  $("mem-legend").innerHTML = [
-    ["live", "active dialog"], ["cache", "parked cache"], ["preload", "preload"],
-    ["weights", "weights"], ["other", "other"], ["free", "free"],
-  ].map(([k, t]) => `<span class="mem-legend__item"><span class="mem-seg mem-seg--${k}"></span>${t}</span>`).join("");
+  $("mem-ram-legend").innerHTML = memLegend([
+    ["mem-seg mem-seg--live", "dialog"], ["mem-seg mem-seg--cache", "cache"],
+    ["mem-seg mem-seg--preload", "preload"], ["mem-seg mem-seg--other", "other"], ["mem-seg mem-seg--free", "free"],
+  ]);
+}
+
+function renderMemoryState(c) {
+  if (!c) return;
+  renderMemoryBars(c.mem);
+  // The Memory State card: the dialog list with where each conversation lives
+  const card = $("mem-card");
+  const convs = Object.entries(c.convs || {});
+  const jobs = c.jobs || {};
+  const empty = !convs.length && !Object.keys(jobs).length;
+  card.hidden = empty;
+  if (empty) return;
+  const m = c.mem || {};
+  $("mem-sum").textContent = [
+    c.ssd_on ? `${fmt(c.ssd_count || 0)} on SSD` : null,
+    c.parked ? `${fmt(c.parked)} parked` : null,
+    m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
+  ].filter(Boolean).join(" · ");
+  $("mem-loc-legend").innerHTML = memLegend([
+    ["tier-seg tier-vram", "VRAM · live"], ["tier-seg tier-ram", "RAM · parked"], ["tier-seg tier-ssd", "SSD"],
+  ]);
   renderMemConvs(c);
 }
 
