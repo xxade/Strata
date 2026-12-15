@@ -145,3 +145,7 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .conv-chip { font-size: 11px; border-radius: 8px; padding: 1px 8px; white-space: nowrap; }
 .conv-chip.load { background: rgba(45, 212, 167, 0.18); color: #2dd4a7; }
 .conv-chip.unload { background: rgba(245, 166, 35, 0.18); color: #f5a623; }
+
+/* The indeterminate progress while a conversation moves to or from the SSD tier */
+.st-progress.indeterminate .st-progress__bar{width:35%;animation:st-slide 1.1s ease-in-out infinite alternate}
+@keyframes st-slide{from{margin-left:0}to{margin-left:65%}}

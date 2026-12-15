@@ -411,6 +411,17 @@ function render(m) {
     const cop = m.conversation_cache ? m.conversation_cache.cache_op : null;
     for (const b of document.querySelectorAll("#state-badges .st-badge[data-s='restoring'], #state-badges .st-badge[data-s='unloading']"))
       b.classList.toggle("on", !!cop && cop.op === (b.dataset.s === "restoring" ? "loading" : "unloading"));
+    const progEl = $("state-progress");
+    if (cop) {
+      const conv = m.conversation_cache.convs ? m.conversation_cache.convs[cop.conv] : null;
+      $("state-label").textContent = (cop.op === "loading" ? "Restoring" : "Unloading") + " conversation " + cop.conv;
+      $("state-detail").textContent = conv && conv.mib ? `${conv.mib >= 1024 ? (conv.mib / 1024).toFixed(1) + " GiB" : Math.round(conv.mib) + " MiB"} ${cop.op === "loading" ? "from SSD" : "to SSD"}` : "";
+      progEl.classList.add("indeterminate");
+      progEl.dataset.tone = cop.op === "loading" ? "info" : "warn";
+      $("state-bar").style.width = "";   // the animated CSS width wins over the inline percent
+    } else {
+      progEl.classList.remove("indeterminate");
+    }
   }
   if (tab === "about") renderAbout(eng, hw, st);
 }
