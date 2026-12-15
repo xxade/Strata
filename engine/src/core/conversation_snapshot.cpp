@@ -560,7 +560,7 @@ bool conversation_kv_range_save(ConversationKv& out, const QsaState& st, const M
     // k/v: data is cells_to * n_head_kv * per; the range takes [cells_from, cells_to) of it
     const size_t stride_k = g.n_head_kv * (size_t)(st.kv_q4 ? (size_t)strata::kernels::kv_q4_bytes_per_head((int)g.head_dim)
                                                             : g.head_dim * (st.kv_int8 || st.kv_hybrid ? 1 : 2));
-    const size_t stride_scale = (st.kv_int8 && !st.kv_q4) ? g.n_head_kv * (size_t)((g.head_dim / 64) * 2) * 2 : 0;
+    const size_t stride_scale = (st.kv_int8 && !st.kv_q4) ? g.n_head_kv * (size_t)((g.head_dim / 64) * 2) : 0;
     const size_t byte_from_k = (size_t)cells_from * stride_k;
     const size_t byte_to_k = (size_t)cells_to * stride_k;
     const size_t n_k = byte_to_k - byte_from_k;

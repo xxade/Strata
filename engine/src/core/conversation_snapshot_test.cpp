@@ -692,5 +692,50 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    // the append-only KV log's range read (phase A-prime): conversation_kv_range_save extracts a cell range from a
+    // streamed state's host pools.  The live wire-in crashed reading those pools with a raw CPU dereference (a
+    // device-mapped host alias must be read through cudaMemcpy); this exercises the forked range read on exactly
+    // that case (mode 1, single_host) and checks it against the full save's bytes for the same range.
+    for (int fmt : {kKvInt8}) {
+        Fixture f(fmt, 1, true);   // INT8, streamed, single host pool (the device-mapped alias case)
+        auto& g = f.g;
+        g.n_layers = 4; g.n_expert = 256;
+        g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+        f.fill(9);   // a known pattern in every pool
+        const int64_t from = 8, to = 20;   // a 12-cell range (3 pages of 4)
+        std::string err;
+        ConversationKv range;
+        check(conversation_kv_range_save(range, f.state, g, from, to, true, err), ("the range read succeeds: " + err).c_str());
+        // the reference: the full save at `to`, then cut the [from, to) cells of each part.  page_size is 4 (the QSA
+        // granule), so the whole cells at `to` and `from` are ceil(upto/4)*4; the per-part stride is the full save's
+        // part size over its cell count.
+        ConversationKv full;
+        check(conversation_kv_save(full, f.state, g, to, true, err), "the full save at `to`");
+        const int64_t cells_to = ((to + 3) / 4) * 4, cells_from = ((from + 3) / 4) * 4;
+        check(range.cells == cells_to - cells_from, "the range has the right cell count");
+        const std::array<const ConversationBuffer*, 5> ref = {&full.k, &full.v, &full.k_scale, &full.v_scale, &full.pooled};
+        const std::array<const ConversationBuffer*, 5> rp = {&range.k, &range.v, &range.k_scale, &range.v_scale, &range.pooled};
+        for (size_t i = 0; i < 5; ++i) {
+            // the per-cell stride (k/v/scales) or per-row (pooled), from the full save's cell count
+            const size_t stride = i == 4 ? (size_t) g.idx_key_dim * 4
+                                        : (cells_to ? ref[i]->size() / (size_t) cells_to : 0);
+            const size_t off = i == 4 ? (size_t)(cells_from / 4) * stride : (size_t) cells_from * stride;
+            const size_t n = rp[i]->size();
+            check(n == (i == 4 ? (size_t)((cells_to + 3) / 4 - (cells_from + 3) / 4) * stride : (size_t)(cells_to - cells_from) * stride),
+                  ("the range part " + std::to_string(i) + " has the right size").c_str());
+            // gather the full save's [from, to) slice and compare byte for byte
+            bool exact = (ref[i]->size() >= off + n);
+            if (exact) {
+                rp[i]->visit(0, n, [&](const uint8_t* p, size_t cnt, size_t at) {
+                    ref[i]->visit(off + at, cnt, [&](const uint8_t* q, size_t c2, size_t) {
+                        if (std::memcmp(p, q, c2) != 0) exact = false;
+                        return true;
+                    });
+                    return true;
+                });
+            }
+            check(exact, ("the range part " + std::to_string(i) + " matches the full save's slice").c_str());
+        }
+    }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
