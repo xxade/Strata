@@ -381,3 +381,27 @@ Every switch reads back the ~181k prefix from the SSD in ~2 s and re-prefills on
 SSD. With the production config (no cap, host RAM free) the whole read wins and stays at 2.6 s
 (reused=217596, verified after removing the cap). The prefix path is the insurance for a tight host: it
 turns a would-be 126 s re-prefill (or a dropped entry) into a bounded tail re-prefill.
+
+## P5 + production config (2026-12-15)
+
+Config now: `--max-context 262144` (256k), `--conversation-cache-mib 6148`, `--conversation-cache-min-free-mib 1024`,
+slots 8, spill 32768 + persist. At 256k a snapshot is ~3.5 GiB (14.2 MiB per 1k tokens), the live host-KV
+~10.5 MiB per 1k tokens, so the 6 GiB RAM tier holds one 256k conversation without touching the SSD tier.
+
+256k cycle (seeds 4242/5353): A1 cold 147.3 s (247551 tokens), B1 cold 148.3 s, A2 restore from RAM
+**1.4 s** (reused 247546); tiers after: `ram=6395 MiB (1 convs parked), ssd=0`.
+
+**P5 (load-time eviction).** The restore gate is pass/fail on free RAM; before P5 a refusal kept the entry and
+fell back to the prefix path. P5 first asks the RAM tier to move its oldest snapshots to the SSD tier
+(`conversations.make_room(image_bytes, 0)`: the evict sink writes them in the background, off the request's
+path), then reads the requested image whole. An evicted conversation reads back from the SSD in a few seconds
+when it is asked for, so the swap costs one round trip each way instead of a prefix + tail re-prefill.
+
+Live proof (seeds 6161/7272/8383, then A again): A, B, C cold-prefilled (~147 s each; B parked A to RAM, then
+C's park evicted A to SSD); the final `A_P5_restore` found RAM held by B's snapshot + live C's KV, so a whole
+read would have been refused: P5 evicted B (`spilled 247770 ... conv=4c91ec44`, background), read A whole
+(`read 247581 tokens back in 2159.3 ms`), wall **4.0 s**, reused 247576, `parked=0` after.
+
+Limits of "no disk at all" on this 31 GiB box with the engine resident (~22 GiB): ~1-2 parked conversations at
+256k, ~3-4 at 128k, more at 32-64k (slots 8 cap). Beyond that the SSD tier takes over gracefully (async write,
+2-5 s whole restore, prefix fallback).
