@@ -96,6 +96,19 @@ class SsdTierLog(unittest.TestCase):
         st = self.poll_lines(READ)
         self.assertEqual((st["convs"]["abcd1234"]["where"], st["convs"]["abcd1234"]["event"]), ("live", "load"))
 
+    def test_cache_op_tracks_loading_and_unloading(self):
+        LOAD = "strata serve: conversation cache: loading conv=abcd1234 from the SSD tier\n"
+        UNL = "strata serve: conversation cache: unloading conv=7657a008 to the SSD tier\n"
+        DONE = ("strata serve: conversation cache: read 217520 tokens back from the SSD tier in 100.0 ms "
+                "(this prompt starts with 217515 of them); on SSD 1, 3125 MiB; conv=abcd1234\n")
+        st = self.poll_lines(LOAD)
+        self.assertEqual(st["cache_op"]["op"], "loading")
+        self.assertEqual(st["cache_op"]["conv"], "abcd1234")
+        st = self.poll_lines(LOAD, UNL)
+        self.assertEqual(st["cache_op"]["op"], "unloading")
+        st = self.poll_lines(LOAD, DONE)
+        self.assertIsNone(st["cache_op"])
+
     def test_no_tier_line_turns_the_card_off(self):
         st = self.poll_lines(SSD_ON, NO_TIER)
         self.assertFalse(st["ssd_on"])

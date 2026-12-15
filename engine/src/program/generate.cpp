@@ -15344,6 +15344,11 @@ int main(int argc, char** argv) {
             }
             return h & 0xffffffffull;
         };
+        // the monitor's live states: one line when a conversation starts moving to or from the SSD tier
+        auto log_unloading = [&](uint64_t id) {
+            std::fprintf(stderr, "strata serve: conversation cache: unloading conv=%08llx to the SSD tier\n",
+                         (unsigned long long) id);
+        };
 
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
             try {
@@ -15373,7 +15378,9 @@ int main(int argc, char** argv) {
         };
         // writes it now, on this thread (the RAM floor after a capture needs the memory back at once)
         auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            return spill_ready(img, why) && spill_write(img, why) != 0;
+            if (!spill_ready(img, why)) return false;
+            log_unloading(conv_short_id(img.live.ids));
+            return spill_write(img, why) != 0;
         };
         // P1 (docs/PARKING_REWORK_PLAN.md): whether a park the RAM gates refuse may still land on the SSD tier.
         // The cost rule is the tier's own (SpillCost::worth); the stage check mirrors spill_ready's.
@@ -15409,7 +15416,10 @@ int main(int argc, char** argv) {
             spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "parked, written in the background"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
-                if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
+                if (spill_ready(v, "evicted from RAM")) {
+                    log_unloading(conv_short_id(v.live.ids));
+                    spill_writer->push(std::move(v));
+                }
             });
         }
         // the writer's written images, freed here (they are on the SSD tier); the bytes freed
@@ -21608,6 +21618,8 @@ int main(int argc, char** argv) {
                             std::string perr;
                             size_t pb = 0;
                             const auto t1 = Clock::now();
+                            std::fprintf(stderr, "strata serve: conversation cache: loading conv=%08llx from the SSD tier\n",
+                                         (unsigned long long) conv_short_id(ids));
                             while (cap >= 4096) {
                                 if (strata::core::session_file_read_prefix(sp_entry->file.string(), *spill_id, cap, pre, pb, perr, limits)) break;
                                 cap = cap * 3 / 4;   // (the linear estimate was off; a shorter prefix may fit)
@@ -21643,6 +21655,9 @@ int main(int argc, char** argv) {
                                     std::optional<uint64_t>(mem5->available), sp_entry->bytes, floor))
                                 conversations.make_room(sp_entry->bytes, 0);
                         }
+                        if (!from_ssd && limits_ok)
+                            std::fprintf(stderr, "strata serve: conversation cache: loading conv=%08llx from the SSD tier\n",
+                                         (unsigned long long) conv_short_id(ids));
                         if (!from_ssd && limits_ok && spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
                         else if (!from_ssd && !ram_refused)

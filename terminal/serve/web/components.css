@@ -58,6 +58,8 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-badge--generating{background:var(--st-accent-tint);color:var(--st-accent-text);border-color:transparent}
 .st-badge--queued{background:var(--st-warn-tint);color:var(--st-warn-text);border-color:transparent}
 .st-badge--error{background:var(--st-danger-tint);color:var(--st-danger-text);border-color:transparent}
+.st-badge--restoring{background:var(--st-warn-tint);color:var(--st-warn-text);border-color:transparent}
+.st-badge--unloading{background:var(--st-info-tint);color:var(--st-info-text);border-color:transparent}
 
 /* chat */
 .st-msg{display:flex;flex-direction:column;gap:6px;max-width:720px}

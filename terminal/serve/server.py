@@ -705,6 +705,9 @@ class ConvCacheLog:
                            r"the request does not wait for the disk")
     SSD_FORCED = re.compile(r"conversation cache: (?:RAM budget short|physical RAM admission short)")
     SSD_TAKEN = re.compile(r"conversation cache: took (\d+) tokens back from the SSD writer")
+    # the live cache states: one line each way, lit until the matching completion line (or 20 s)
+    LOADING = re.compile(r"conversation cache: loading conv=([0-9a-f]{8}) from the SSD tier")
+    UNLOADING = re.compile(r"conversation cache: unloading conv=([0-9a-f]{8}) to the SSD tier")
     # the per-request tier line (the monitor's three-colour bar): where the retained state lives right now
     TIERS = re.compile(r"conversation cache: tiers: vram=(\d+) MiB, ram=(\d+) MiB \((\d+) convs parked\), "
                        r"ssd=(\d+) MiB \((\d+) on tier\)")
@@ -734,7 +737,8 @@ class ConvCacheLog:
                       "ssd_queued": 0, "ssd_forced": 0, "ssd_taken": 0, "ssd_failed": 0,
                       "last_ssd_write": None, "last_ssd_read": None,
                       "tiers_vram_mib": None, "tiers_ram_mib": None, "tiers_ram_convs": None,
-                      "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None, "convs": {}}
+                      "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None, "convs": {},
+                      "cache_op": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -743,12 +747,16 @@ class ConvCacheLog:
             st = self._poll(path, start)
             st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
             st["convs"] = {k: dict(v) for k, v in st["convs"].items()}
+            cop = st["cache_op"]
+            if cop and time.time() - cop.get("at", 0) > 20:   # a move whose completion line never arrived
+                st["cache_op"] = None
             return st
 
     def _conv(self, line: str, tokens: int, where: str, event: str, mib=None, now=None) -> None:
         m = self.CONV.search(line)
         if not m:
             return
+        self.state["cache_op"] = None   # a completion line ends whatever the move was
         self.state["convs"][m.group(1)] = {"tokens": tokens, "mib": mib, "where": where, "event": event, "at": now}
 
     def _refused(self, reason: str) -> None:
@@ -825,6 +833,16 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                continue
+            m = self.LOADING.search(line)
+            if m:
+                st = self.state
+                st["cache_op"] = {"op": "loading", "conv": m.group(1), "at": now}
+                continue
+            m = self.UNLOADING.search(line)
+            if m:
+                st = self.state
+                st["cache_op"] = {"op": "unloading", "conv": m.group(1), "at": now}
                 continue
             m = self.TIERS.search(line)
             if m:
