@@ -1500,7 +1500,7 @@ bool read_prefix_impl(const std::string& path, const SessionFileIdentity& id, in
     parsed.live = *chosen;
     parsed.checkpoints.erase(
         std::remove_if(parsed.checkpoints.begin(), parsed.checkpoints.end(),
-                       [&](const ConversationCheckpoint& c) { return (int64_t) c.ids.size() >= keep; }),
+                       [&](const ConversationCheckpoint& c) { return (int64_t) c.ids.size() > keep; }),   // the chosen checkpoint stays in the chain: the restore looks the resume point up in it
         parsed.checkpoints.end());
     parsed.kv = std::move(kvs);
     image = std::move(parsed);

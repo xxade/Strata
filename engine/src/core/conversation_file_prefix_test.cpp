@@ -123,7 +123,8 @@ int main() {
     if (!pre_ok) std::fprintf(stderr, "  prefix read refused: %s (status %s)\n", perr.c_str(), session_error_name(psts.error));
     check(pre_ok, "prefix read succeeds");
     check(pre.live.ids.size() == 500, "prefix resumes at the 500-token checkpoint");
-    check(pre.checkpoints.size() == 1 && pre.checkpoints[0].ids.size() == 10, "prefix keeps the chain below the resume point");
+    check(pre.checkpoints.size() == 2 && pre.checkpoints[0].ids.size() == 10 && pre.checkpoints[1].ids.size() == 500,
+          "prefix keeps the chain up to and including the resume point");
     check(pre.kv.size() == 2, "prefix keeps both layers");
     check(pre.kv[0].cells == 512, "prefix truncates cells to whole pages below the checkpoint");
     const std::vector<uint8_t> wk = get(original.kv[0].k), pk = get(pre.kv[0].k);

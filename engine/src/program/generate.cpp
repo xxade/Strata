@@ -21631,7 +21631,7 @@ int main(int argc, char** argv) {
                                          spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         }
                         incoming.emplace(std::move(image));
-                        taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        taken = prefix_done ? strata::core::ConversationCache::Match{SIZE_MAX, (int64_t) image.live.ids.size(), false, 0} : sp;   // (a prefix restore resumes at the prefix, not at the whole entry; the entry stays on the SSD)   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", sp_tokens, why.c_str());
