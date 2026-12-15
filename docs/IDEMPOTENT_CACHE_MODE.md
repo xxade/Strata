@@ -43,3 +43,16 @@ LRU-from-tail with `queued[0]` pinned.
 3. Wire into serve loop behind `--conversation-cache-mode`.
 4. Live A-B-C switch test; compare to legacy.
 5. Delete the legacy crutch path (BackgroundWriter/RAM-gate/prefix-restore/soft-RAM).
+## Status
+
+- **Phase 1 (Loader) - done** (this branch): `session_file_load_resume` in
+  `conversation_file.{hpp,cpp}`.  A load stops at any K/V layer boundary and
+  continues from there; `SessionLoadState` is the whole progress.  The payload
+  hash is snapshotted at every boundary (`SessionHasher::snapshot/restore`), so a
+  load split over many calls verifies like one whole read.  The per-part gate
+  (`SessionReadLimits::admit_part`) stops the load at a boundary when the budget
+  runs out (memory-class stop); corruption and identity mismatches fail closed.
+  Test: `conversation_file_resume_test` (stops at every boundary, cancel/resume,
+  torn files, progress); the whole-read tests pass unchanged.
+- Phase 2 (Evictor): LRU from the tail, queued[0] pinned - on the ConversationCache.
+- Phase 3: serve-loop wiring behind `--conversation-cache-mode idempotent|legacy`.
