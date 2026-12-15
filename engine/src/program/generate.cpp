@@ -21579,7 +21579,12 @@ int main(int argc, char** argv) {
                     }
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
-            spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+            // The writer's done bucket is on the SSD tier: its RAM is reclaimable, so it counts as free for the
+            // restore gate below.  spill_reclaim() frees it here; the bare MemAvailable does not show memory the C
+            // library keeps in its arena after a free, so the reclaimed bytes are added back explicitly.
+            const auto mem_soft = strata::core::sample_host_memory();
+            const std::optional<uint64_t> avail_soft = mem_soft ? std::optional<uint64_t>(mem_soft->available) : std::nullopt;
+            const uint64_t soft_reclaimed = spill_reclaim();   // what the writer finished meanwhile is on the SSD tier
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
@@ -21599,10 +21604,17 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o, &ram_refused](uint64_t need, std::string& w) {
+                        limits.admit = [floor, &o, &ram_refused, avail_soft, soft_reclaimed](uint64_t need, std::string& w) {
                             const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                            std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                            // The done bucket's RAM is on the SSD tier and reusable: count the larger of the live
+                            // MemAvailable and the pre-reclaim reading plus the reclaimed bytes (max avoids double
+                            // counting when the free already returned the memory to the OS).
+                            if (avail && avail_soft && soft_reclaimed) {
+                                const uint64_t soft = *avail_soft + soft_reclaimed;
+                                if (soft > *avail) *avail = soft;
+                            }
+                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
                             ram_refused = true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
