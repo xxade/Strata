@@ -506,6 +506,10 @@ function renderMemoryState(c) {
   renderMemConvs(c);
 }
 
+function memSize(bytes) {   // MiB below a GiB, GiB above: a 143 MiB conversation is not "0.1 GB"
+  const mib = bytes / 1048576;
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.round(mib)} MiB`;
+}
 function renderMemConvs(c) {
   const list = $("mem-convs");
   const convs = Object.entries(c && c.convs ? c.convs : {});
@@ -531,7 +535,7 @@ function renderMemConvs(c) {
     const bar = ["vram", "ram", "ssd"].filter((k) => segs[k]).map((k) => `<div class="tier-seg tier-${k}" style="width:${segs[k]}%"></div>`).join("");
     let chip;
     if (job && job.state === "stopped") {
-      chip = `<span class="conv-chip preload">&#10227; preload ${gb(job.progress)} / ${gb(job.total)} — continues on the next switch</span>`;
+      chip = `<span class="conv-chip preload">&#10227; preload ${memSize(job.progress)} / ${memSize(job.total)} — continues on the next switch</span>`;
     } else if (job && job.state === "continuing" || (c.cache_op && c.cache_op.conv === id && c.cache_op.op === "loading")) {
       chip = `<span class="conv-chip load">&#10227; loading&hellip;</span>`;
     } else if (job && job.state === "failed") {
@@ -543,7 +547,7 @@ function renderMemConvs(c) {
     } else {
       chip = `<span class="conv-chip unload">&#11014; unloaded ${since(v.at)}</span>`;
     }
-    const size = v.mib ? ` &middot; ${gb(v.mib * 1048576)}` : "";
+    const size = v.mib ? ` &middot; ${memSize(v.mib * 1048576)}` : "";
     return `<div class="conv-row"><span class="conv-id">${id}</span><span class="conv-tok">${fmt(v.tokens || 0)} tokens${size}</span>` +
       `<div class="conv-bar">${bar}</div>${chip}</div>`;
   }).join("");
