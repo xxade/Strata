@@ -61,6 +61,7 @@
 #include "strata/core/conversation_spill.hpp"
 #include "strata/core/idempotent_loader.hpp"   // the idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md)
 #include "strata/core/kv_stream_writer.hpp"    // the KV stream to SSD (phase A of docs/IDEMPOTENT_ARCHITECTURE.md)
+#include "strata/core/kv_log.hpp"              // the append-only KV log (phase A-prime of docs/KV_LOG_FORMAT.md)
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -15960,24 +15961,103 @@ int main(int argc, char** argv) {
         // the stream writer.  Runs on the serve thread; conversation_snapshot_save synchronizes the device itself.  The
         // image is the live state + the K/V of every layer (the park's capture, minus the RAM admission); latest-wins so a
         // push replaces an obsolete pending snapshot.  Layer splits are not streamed in phase A (stages empty here).
-        auto stream_capture = [&](int64_t L) -> bool {
-            if (!stream_writer || !spill.enabled() || L < 1 || !stages.empty()) return false;
-            std::vector<int32_t> ids(cur.begin(), cur.begin() + L);   // cur is int64_t; the view wants int32_t
-            std::vector<ImgKey> imgs = imgs_below(req_imgs, L);
-#ifdef STRATA_WITH_LOOP
-            const strata::core::ConversationView view{ids, imgs, checks, cvec_cached, loop_key_cached};
-#else
-            const strata::core::ConversationView view{ids, imgs, checks, cvec_cached};
-#endif
-            const strata::core::QsaState* draft = use_mtp && !mtp_first ? &mtp.kv_state() : nullptr;
-            strata::core::SavedConversation image;
+        // Phase A-prime: the append-only KV log.  On a checkpoint, extract the page deltas (the cells since the
+        // last flushed page) from the host pools and append them to conv-<serial>.kvlog; the running state goes to
+        // the .kvmeta side-car.  This replaces the periodic full snapshot: the total I/O is the KV once (~50 KiB per
+        // page boundary), written calmly, instead of rewriting the whole prefix every checkpoint.
+        int64_t kvlog_last_cells = 0;                 // the cells already on disk (the delta starts here)
+        std::string kvlog_path;                       // conv-<serial>.kvlog (set on the first flush)
+        auto kvlog_flush = [&](int64_t L) -> bool {
+            if (!spill.enabled() || L < 1 || !stages.empty()) return false;
+            const int64_t cells = ((L + 3) / 4) * 4;   // whole cells (page_size 4)
+            if (cells <= kvlog_last_cells) return true;   // nothing new since the last flush
+            // the log's identity and geometry
+            strata::core::SessionFileIdentity lid;
             std::string err;
-            if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft, err, {}, nullptr, nullptr, nullptr)) {
-                std::fprintf(stderr, "strata serve: conversation cache: the KV stream snapshot at %lld tokens failed: %s\n",
-                             (long long) L, err.c_str());
+            if (!session_identity(lid, err, {})) {
+                std::fprintf(stderr, "strata serve: conversation cache: the KV log is off: no fingerprint (%s)\n", err.c_str());
                 return false;
             }
-            stream_writer->push(std::move(image));
+            // the log path: the conv short id (as the spill tier's serial proxy)
+            const uint64_t cid = conv_short_id(std::vector<int32_t>(cur.begin(), cur.begin() + L));
+            if (kvlog_path.empty()) {
+                kvlog_path = spill.dir() / ("conv-" + std::to_string(cid) + ".kvlog");
+            }
+            // the host pools' layout (INT8 mode: k_q, v_q, k_scale, v_scale, idx_pooled)
+            const int64_t n_qsa = g.n_qsa_layers();
+            const int64_t page_cells = 4;
+            const int64_t per = g.head_dim;            // INT8: 1 byte per dim
+            const int64_t scale_entries = (g.head_dim / 64) * 2;
+            std::vector<strata::core::kv_log::Record> recs;
+            for (int64_t layer = 0; layer < n_qsa; ++layer) {
+                const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (size_t) layer];
+                // the new cells: from kvlog_last_cells to cells
+                const int64_t new_cells = cells - kvlog_last_cells;
+                if (new_cells <= 0) continue;
+                // split the new cells into pages (4 cells each)
+                for (int64_t page_start = kvlog_last_cells; page_start < cells; page_start += page_cells) {
+                    const int64_t page_end = std::min(page_start + page_cells, cells);
+                    const int64_t n_cells = page_end - page_start;
+                    const uint32_t page_idx = (uint32_t) (page_start / page_cells);
+                    // build the payload: k, v, k_scale, v_scale, pooled for this layer+page
+                    std::string payload;
+                    // k: new_cells * n_head_kv * per bytes from host.k_q + page_start*n_head_kv*per
+                    const int64_t k_off = page_start * g.n_head_kv * per;
+                    const int64_t k_n = n_cells * g.n_head_kv * per;
+                    payload.append((const char*) q.host.k_q + k_off, (size_t) k_n);
+                    // v: same as k
+                    payload.append((const char*) q.host.v_q + k_off, (size_t) k_n);
+                    // k_scale: new_cells * n_head_kv * scale_entries * 2 (fp16) bytes
+                    const int64_t s_off = page_start * g.n_head_kv * scale_entries;
+                    const int64_t s_n = n_cells * g.n_head_kv * scale_entries * 2;
+                    payload.append((const char*) q.host.k_scale + s_off, (size_t) s_n);
+                    // v_scale: same
+                    payload.append((const char*) q.host.v_scale + s_off, (size_t) s_n);
+                    // pooled: 1 row (idx_block 4 cells) * idx_dim * 4 bytes
+                    const int64_t p_off = (page_start / 4) * g.idx_key_dim * 4;
+                    payload.append((const char*) q.idx_pooled + p_off, (size_t) (g.idx_key_dim * 4));
+                    strata::core::kv_log::Record rec;
+                    rec.layer = (uint32_t) layer;
+                    rec.page_idx = page_idx;
+                    rec.n_cells = (uint32_t) n_cells;
+                    rec.format = (uint16_t) strata::core::qsa_kv_format(q);
+                    rec.len = (uint32_t) payload.size();
+                    rec.payload = std::move(payload);
+                    recs.push_back(std::move(rec));
+                    payload.clear();
+                }
+            }
+            // the indexer row (layer marker) per page
+            for (int64_t page_start = kvlog_last_cells; page_start < cells; page_start += page_cells) {
+                const uint32_t page_idx = (uint32_t) (page_start / page_cells);
+                strata::core::kv_log::Record rec;
+                rec.layer = strata::core::kv_log::kIdxLayerMarker;
+                rec.page_idx = page_idx;
+                rec.n_cells = 4;
+                rec.format = 0;
+                rec.len = 0;   // the indexer row is empty here (the pooled goes with the layers)
+                recs.push_back(std::move(rec));
+            }
+            // open the log (header) on the first flush, then append
+            static std::optional<strata::core::kv_log::LogWriter> kvlog_writer;
+            if (!kvlog_writer) {
+                kvlog_writer.emplace(kvlog_path, lid, (uint64_t) n_qsa, page_cells, (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
+                if (!kvlog_writer->open(err)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: the KV log could not open: %s\n", err.c_str());
+                    kvlog_writer.reset();
+                    return false;
+                }
+            }
+            if (!kvlog_writer->append(recs, err)) {
+                std::fprintf(stderr, "strata serve: conversation cache: the KV log append failed: %s\n", err.c_str());
+                return false;
+            }
+            const int64_t delta_cells = cells - kvlog_last_cells;
+            kvlog_last_cells = cells;
+            size_t bytes = 0;
+            for (const auto& r : recs) bytes += 24 + r.payload.size();
+            std::fprintf(stderr, "strata serve: conversation cache: appended %lld cells (%zu KiB, %zu records) to the KV log conv=%08llx\n",
+                         (long long) delta_cells, bytes >> 10, recs.size(), (unsigned long long) cid);
             return true;
         };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
@@ -16272,10 +16352,10 @@ int main(int argc, char** argv) {
                 }
                 if (periodic_checkpoint) pp_next_check = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                 if (tail_checkpoint) pp_tail_saved = true;
-                // Phase A: stream the live dialog's KV to the SSD tier at each periodic prompt checkpoint, so the SSD copy
-                // is fresh during the read (docs/IDEMPOTENT_ARCHITECTURE.md).  Piggybacks on --prompt-cache-every; off
-                // unless --kv-stream-every is given.  Latest-wins: a push replaces an obsolete pending snapshot.
-                if (periodic_checkpoint && stream_writer) stream_capture(done);
+                // Phase A-prime: append the live dialog's KV page deltas to the append-only log at each periodic prompt
+                // checkpoint, so the SSD copy is fresh during the read with calm, even I/O (docs/KV_LOG_FORMAT.md).
+                // Piggybacks on --prompt-cache-every; off unless --kv-stream-every is given.
+                if (periodic_checkpoint && o.kv_stream_every > 0) kvlog_flush(done);
             }
             return true;
         };
