@@ -21630,8 +21630,9 @@ int main(int argc, char** argv) {
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
                                          spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         }
+                        const int64_t taken_tokens = (int64_t) image.live.ids.size();   // (before the move below)
                         incoming.emplace(std::move(image));
-                        taken = prefix_done ? strata::core::ConversationCache::Match{SIZE_MAX, (int64_t) image.live.ids.size(), false, 0} : sp;   // (a prefix restore resumes at the prefix, not at the whole entry; the entry stays on the SSD)   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        taken = prefix_done ? strata::core::ConversationCache::Match{SIZE_MAX, taken_tokens, false, 0} : sp;   // (a prefix restore resumes at the prefix, not at the whole entry; the entry stays on the SSD)   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", sp_tokens, why.c_str());
