@@ -21632,9 +21632,10 @@ int main(int argc, char** argv) {
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
                         // The soft gate: a part is read while the free RAM covers it plus the floor.  A stopped
-                        // load keeps its job - the next switch continues from the boundary - and the bytes the
-                        // stopped job already holds count as used, so the gate sees them.
-                        limits.admit_part = [floor, &o, &conv_loader, avail_soft, soft_reclaimed](uint64_t need, std::string& w) {
+                        // load keeps its job - the next switch continues from the boundary.  The bytes the job
+                        // already holds are NOT added here: MemAvailable already excludes them (the job's RAM is
+                        // used memory), and counting them twice would stop the load for good once the job grew.
+                        limits.admit_part = [floor, &o, avail_soft, soft_reclaimed](uint64_t need, std::string& w) {
                             const auto mem = strata::core::sample_host_memory();
                             std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
                             // The done bucket's RAM is on the SSD tier and reusable: count the larger of the live
@@ -21643,7 +21644,7 @@ int main(int argc, char** argv) {
                                 const uint64_t soft = *avail_soft + soft_reclaimed;
                                 if (soft > *avail) *avail = soft;
                             }
-                            if (avail && *avail > floor + need + conv_loader.held_bytes()) return true;
+                            if (avail && *avail > floor + need) return true;
                             w = "not enough RAM for the next part (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
