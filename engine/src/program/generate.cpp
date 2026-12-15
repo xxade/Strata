@@ -59,6 +59,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/idempotent_loader.hpp"   // the idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md)
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -1124,6 +1125,12 @@ struct Options {
     int loop_passes = 0;        ///< --loop-passes T (0: the window's default, 2)
 #endif
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
+    /// --serve: the conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md).  "legacy": the park/restore path with
+    /// the RAM gate, the prefix restore and the background writer.  "idempotent": between-dialog loads go through
+    /// ConversationLoader - a load stops at a K/V layer boundary when the RAM is short and CONTINUES from there on
+    /// the next switch (an interrupted load is not lost work); no prefix-restore crutch, the entry stays on the SSD
+    /// tier until it is loaded whole.  The within-dialog KV streaming (kv_mode 1) is the same in both modes.
+    std::string conversation_cache_mode = "legacy";
     int64_t conversation_restore_mib = 0; // P4: cap for the SSD-tier restore read; 0 = the RAM gate decides, a capped
                                           // read restores the longest prefix that fits and re-prefills the tail
     int conversation_cache_slots = 4;
@@ -1353,6 +1360,9 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
+                 "  --conversation-cache-mode M  --serve: the between-dialog cache mode: \"legacy\" (park/restore with the\n"
+                 "                       RAM gate, prefix restore and background writer) or \"idempotent\" (a load stops at a\n"
+                 "                       K/V layer boundary when RAM is short and continues from there; default legacy)\n"
                  "  --conversation-restore-mib N  --serve: cap the SSD-tier restore read (0 = the RAM gate decides); a conversation\n"
                  "                               over the cap is restored as the longest prefix that fits, the tail is re-prefilled\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
@@ -4336,6 +4346,14 @@ int main(int argc, char** argv) {
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
+        else if (a == "--conversation-cache-mode") {
+            const std::string value = next("--conversation-cache-mode");
+            if (value != "legacy" && value != "idempotent") {
+                std::fprintf(stderr, "%s needs \"legacy\" or \"idempotent\" (got %s)\n", a.c_str(), value.c_str());
+                return 2;
+            }
+            o.conversation_cache_mode = value;
+        }
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
@@ -15407,6 +15425,10 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(spill_cost_mu);
             return spill_cost.worth((int64_t) tokens, bytes);
         };
+        // The idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md): per-conversation resumable load
+        // jobs for the SSD-tier restore below.  A job outlives any single request - a load that stopped at a K/V
+        // layer boundary continues from there on the next switch - so the loader lives in the serve scope.
+        strata::core::ConversationLoader conv_loader;
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
@@ -21600,6 +21622,75 @@ int main(int argc, char** argv) {
                     std::string why;
                     bool ram_refused = false;   // (the transient case: the host was too tight, the entry is still fine on the disk)
                     bool prefix_done = false;   // (P4: a prefix was restored, the log below belongs to the whole read)
+                    if (o.conversation_cache_mode == "idempotent") {
+                        // The idempotent load (docs/IDEMPOTENT_CACHE_MODE.md): no RAM-gate refusal, no prefix
+                        // crutch - the loader stops at a K/V layer boundary when the RAM is short and CONTINUES
+                        // from there on the next switch; the entry stays on the SSD tier until it is loaded whole.
+                        // The operator's restore cap belongs to the prefix path and does not apply here; the gate
+                        // below covers the RAM.
+                        strata::core::SessionReadLimits limits;
+                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                        pools_budget.shrink((size_t) -1);
+                        // The soft gate: a part is read while the free RAM covers it plus the floor.  A stopped
+                        // load keeps its job - the next switch continues from the boundary - and the bytes the
+                        // stopped job already holds count as used, so the gate sees them.
+                        limits.admit_part = [floor, &o, &conv_loader, avail_soft, soft_reclaimed](uint64_t need, std::string& w) {
+                            const auto mem = strata::core::sample_host_memory();
+                            std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                            // The done bucket's RAM is on the SSD tier and reusable: count the larger of the live
+                            // MemAvailable and the pre-reclaim reading plus the reclaimed bytes.
+                            if (avail && avail_soft && soft_reclaimed) {
+                                const uint64_t soft = *avail_soft + soft_reclaimed;
+                                if (soft > *avail) *avail = soft;
+                            }
+                            if (avail && *avail > floor + need + conv_loader.held_bytes()) return true;
+                            w = "not enough RAM for the next part (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                            return false;
+                        };
+                        bool limits_ok = false;
+                        bool limits_refused = false;   // (a real refusal, not a RAM shortage: the entry cannot be read here either)
+                        try {
+                            limits_ok = strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why);
+                            limits_refused = !limits_ok;
+                        } catch (const std::bad_alloc&) {
+                            why = "not enough RAM to form the read limits";
+                        }
+                        if (limits_ok) {
+                            // P5's room-making, same rule: RAM held by other parked snapshots is the cheapest thing
+                            // to move - evict the oldest (the LRU tail) so this one loads.  What stays protected is
+                            // the queue's (the cache's protect set), never the live window.
+                            if (conversations.size() > 0 && sp_entry->bytes > 0) {
+                                const auto mem5 = strata::core::sample_host_memory();
+                                if (mem5 && !strata::core::conversation_memory_admit(
+                                        std::optional<uint64_t>(mem5->available), sp_entry->bytes, floor))
+                                    conversations.make_room(sp_entry->bytes, 0);
+                            }
+                            const auto outcome = conv_loader.load(sp_entry->file.string(), *spill_id, limits, image, why);
+                            if (outcome == strata::core::ConversationLoader::Outcome::Loaded) {
+                                from_ssd = true;
+                                if (spill.persistent()) spill.touch(sp.serial);   // (kept: a restart finds it again, as take_serial does)
+                                else spill.drop_serial(sp.serial);                // (the image is back in RAM; the tier's copy goes)
+                            } else if (outcome == strata::core::ConversationLoader::Outcome::Stopped) {
+                                std::fprintf(stderr, "strata serve: conversation cache: the load of conv=%08llx stopped at %llu of %llu "
+                                                     "payload bytes (%s); the entry stays on the SSD tier and the next switch "
+                                                     "continues it\n",
+                                             (unsigned long long) conv_short_id(ids),
+                                             (unsigned long long) conv_loader.progress_bytes(sp_entry->file.string()),
+                                             (unsigned long long) sp_bytes, why.c_str());
+                            } else {
+                                std::fprintf(stderr, "strata serve: conversation cache: the load of conv=%08llx failed (%s); "
+                                                     "the entry is dropped and the prompt is read again\n",
+                                             (unsigned long long) conv_short_id(ids), why.c_str());
+                                spill.drop_serial(sp.serial);
+                            }
+                        } else if (limits_refused) {
+                            // (limits that cannot be formed for this runtime: the entry cannot be read here either,
+                            // as in the legacy path - dropping it keeps the tier's LRU honest)
+                            spill.drop_serial(sp.serial);
+                        }
+                    } else {
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
@@ -21692,6 +21783,7 @@ int main(int argc, char** argv) {
                         why = "not enough RAM to read it";
                         spill.drop_serial(sp.serial);
                     }
+                    }   // (the mode branch: legacy above, idempotent below the conversation_cache_mode check)
                     if (from_ssd) {
                         if (!prefix_done) {
                             std::lock_guard<std::mutex> lk(spill_cost_mu);

@@ -54,5 +54,24 @@ LRU-from-tail with `queued[0]` pinned.
   runs out (memory-class stop); corruption and identity mismatches fail closed.
   Test: `conversation_file_resume_test` (stops at every boundary, cancel/resume,
   torn files, progress); the whole-read tests pass unchanged.
-- Phase 2 (Evictor): LRU from the tail, queued[0] pinned - on the ConversationCache.
-- Phase 3: serve-loop wiring behind `--conversation-cache-mode idempotent|legacy`.
+- **Phase 2 (Evictor) - done**: `ConversationCache::protect(serials)` - the protected
+  serials (the serve loop's queue) are never evicted: `drop_oldest`, `make_room`'s
+  stays and the evictable counters alike.  Eviction stays LRU-from-the-oldest among
+  the unprotected.  The queue itself lives above the engine (it serves one request at
+  a time), so the pinning is wired when the queue becomes visible to the engine; the
+  API is ready.  Test: conversation_cache_test (protect section).
+- **Phase 3a (Loader) - done**: `ConversationLoader` (idempotent_loader.hpp) - per-
+  conversation resumable jobs over session_file_load_resume: Stopped keeps the job,
+  Loaded erases it, Failed (corrupt / identity change) drops it; `drop()` during a
+  long read takes the partial progress with it; `held_bytes`/`progress_bytes` for the
+  serve-loop gate and the monitor.  Test: idempotent_loader_test.
+- **Phase 3b (serve-loop wiring) - in progress**: `--conversation-cache-mode
+  idempotent|legacy` (default legacy).  In idempotent mode the SSD-tier restore goes
+  through the loader: no RAM-gate refusal, no prefix crutch - a short RAM stops the
+  load at a layer boundary and the entry stays on the SSD tier; the next switch
+  continues it.  Loaded: the entry leaves the tier (non-persistent) or is touched
+  (persistent, `ConversationSpill::touch`).  Failed: the entry is dropped, the prompt
+  is read again.  make_room (P5) still evicts the oldest RAM snapshots first.
+- Phase 4: live A-B-C switch test vs legacy (needs an engine restart - coordinate).
+- Phase 5: delete the legacy crutch path (BackgroundWriter/RAM-gate/prefix-restore/
+  soft-RAM) once the mode is proven.

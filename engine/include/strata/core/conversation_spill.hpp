@@ -445,6 +445,18 @@ public:
     }
 
     void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
+    /// Records that entry `serial` was read and kept (the resumable load, docs/IDEMPOTENT_CACHE_MODE.md): the use
+    /// counter and the index file's mtime move as take_serial's do, so the tier's LRU and a restart's adoption see
+    /// it as just used.  False when the entry is not listed.
+    bool touch(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX) return false;
+        entries_[i].used = ++tick_;
+        std::error_code ec;
+        std::filesystem::last_write_time(meta_path(entries_[i].file), std::filesystem::file_time_type::clock::now(), ec);
+        return true;
+    }
     /// Drops entry `serial` and its file; false when it was not listed.
     bool drop_serial(uint64_t serial) {
         std::lock_guard<std::mutex> lk(mu_);
