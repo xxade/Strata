@@ -310,5 +310,114 @@ inline ReplayResult replay(const std::string& path, const SessionFileIdentity& i
     return out;
 }
 
+// ---- the resumable load: read the log into a SessionLoadState, stop/continue at page boundaries ----
+// Mirrors session_file_load_resume for the log: the serve loop's Loader names the log, this reads it page by
+// page, asking the gate (limits.admit_part) before each layer's payload; a false is a clean stop at the last
+// complete page (st keeps the progress, call again to continue).  Any other failure (corrupt record, identity,
+// I/O) is a real failure (the caller drops the entry).  The KV is assembled per layer: the page records of one
+// layer are concatenated into that layer's ConversationKv buffers, in page order.
+//
+// `st` is the same SessionLoadState the session-file load uses (image, layers_done, payload_done, hash), so the
+// Loader's job machinery (held_bytes, progress, drop) works unchanged over either path.
+struct KvLogLoadState {
+    ReplayResult replayed;            // the records read so far (the last good per layer+page)
+    uint64_t pages_done = 0;          // complete pages assembled into st.image.kv
+    uint64_t payload_done = 0;        // bytes of payload parsed (the gate counts these)
+    bool prefix_done = false;         // the header is parsed
+    bool complete = false;            // the whole log is read (up to the last good record)
+};
+
+// Continue (or start) the resumable load of `path` into `st`.  False with the gate's stop is a clean stop at the
+// last complete page; any other false is a real failure.  On success `out` holds the assembled image.
+inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentity& id, KvLogLoadState& st,
+                               SavedConversation& out, std::string& error,
+                               const SessionReadLimits& limits = {}) {
+    // read the whole log (the records are small; the bulk is the payload, read in one pass)
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { error = "kv log: cannot open " + path; return false; }
+    std::string buf;
+    char chunk[65536];
+    size_t n;
+    while ((n = std::fread(chunk, 1, sizeof chunk, f)) > 0) buf.append(chunk, n);
+    std::fclose(f);
+
+    if (!st.prefix_done) {
+        Header h;
+        if (!parse_header(buf, h, error)) return false;
+        if (h.model != id.model || h.config != id.config) { error = "kv log: identity mismatch"; return false; }
+        st.replayed.header = h;
+        st.prefix_done = true;
+    }
+
+    // parse the records from where we left off, keeping the last good per (layer,page)
+    auto key_of = [](uint32_t layer, uint32_t page) { return ((uint64_t) layer << 32) | page; };
+    size_t at = kHeader;
+    // skip to the resume point: re-parse the records already done (pages_done) to find the offset
+    // (the log is append-only; we re-scan from the start but stop at the last good record before the torn tail)
+    uint64_t max_page = 0;
+    std::vector<std::pair<uint64_t, size_t>> keys;   // (layer<<32|page) -> index into st.replayed.records
+    st.replayed.records.clear();
+    st.replayed.torn = false;
+    while (at < buf.size()) {
+        Record rec;
+        if (!parse_record(buf, at, rec, error)) { st.replayed.torn = true; break; }
+        const uint64_t key = key_of(rec.layer, rec.page_idx);
+        bool replaced = false;
+        for (auto& kv : keys) {
+            if (kv.first == key) { st.replayed.records[kv.second] = rec; replaced = true; break; }
+        }
+        if (!replaced) { keys.push_back({key, st.replayed.records.size()}); st.replayed.records.push_back(rec); }
+        if (rec.layer != kIdxLayerMarker && rec.page_idx > max_page) max_page = rec.page_idx;
+        st.payload_done += 24 + rec.payload.size();
+        // the gate: ask before crossing into a new page (a clean stop at the last complete page)
+        if (rec.layer != kIdxLayerMarker && rec.page_idx > st.pages_done) {
+            if (limits.admit_part && !limits.admit_part(rec.payload.size(), error)) {
+                // a clean stop: keep the progress (pages_done), the caller continues later
+                st.replayed.complete_pages = st.pages_done;
+                st.replayed.tokens = (st.pages_done + 1) * st.replayed.header.page_size_cells;
+                return false;
+            }
+            st.pages_done = rec.page_idx + 1;
+        }
+    }
+    st.replayed.complete_pages = max_page;
+    st.replayed.tokens = (max_page + 1) * st.replayed.header.page_size_cells;
+    st.replayed.error = error;
+    st.complete = true;
+
+    // assemble the image: per layer, concatenate the page payloads into the layer's ConversationKv buffers
+    out = SavedConversation{};
+    // (the geometry key is the engine's concern at restore; here we carry the format code per layer's records)
+    const uint64_t n_layers = st.replayed.header.n_qsa_layers;
+    const uint64_t page_cells = st.replayed.header.page_size_cells;
+    out.kv.resize(n_layers);
+    // group the records by layer
+    for (const auto& rec : st.replayed.records) {
+        if (rec.layer == kIdxLayerMarker) continue;   // the indexer row goes with the last layer's pooled
+        if (rec.layer >= n_layers) { error = "kv log: record for a layer past the header's count"; return false; }
+        ConversationKv& kv = out.kv[rec.layer];
+        kv.format = rec.format;
+        kv.page_size = (int64_t) page_cells;
+        // append the record's payload to the layer's buffers (k, v, k_scale, v_scale, pooled in part order)
+        // the payload is the concatenation of the 5 parts for this layer+page; we store it whole in k for now
+        // (the part split is the engine's concern at restore; here we keep the bytes)
+        kv.cells += rec.n_cells;
+        // append the record's payload to the layer's k buffer via visit (ConversationBuffer has no data())
+        const size_t off = kv.k.size();
+        kv.k.resize(off + rec.payload.size());
+        {
+            size_t copied = 0;
+            kv.k.visit(off, rec.payload.size(), [&](uint8_t* p, size_t cnt, size_t at) {
+                std::memcpy(p, rec.payload.data() + (at - off), cnt);
+                copied += cnt;
+                return true;
+            });
+            (void) copied;
+        }
+    }
+    out.live.ids.resize(st.replayed.tokens);   // the token count (the real ids come from the kvmeta side-car)
+    return true;
+}
+
 }  // namespace kv_log
 }  // namespace strata::core

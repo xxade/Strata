@@ -175,6 +175,26 @@ int main() {
         std::remove(path.c_str());
     }
 
+    // 7. the resumable load round-trips: write pages, load them, the token count and the layers come back
+    {
+        const std::string path = tmp_path("kvlog_test6.kvlog");
+        std::remove(path.c_str());
+        kl::LogWriter w(path, id, 3, 4, 5);   // 3 layers, page 4 cells
+        std::string err;
+        w.open(err);
+        // two page flushes: page 0 and page 1, three layers each
+        w.append({rec(0, 0, 4, "L0P0"), rec(1, 0, 4, "L1P0"), rec(2, 0, 4, "L2P0")}, err);
+        w.append({rec(0, 1, 4, "L0P1"), rec(1, 1, 4, "L1P1"), rec(2, 1, 4, "L2P1")}, err);
+        kl::KvLogLoadState st;
+        SavedConversation out;
+        check(kl::kv_log_load_resume(path, id, st, out, err), "the resumable load succeeds: " + err);
+        check(st.complete, "the load is complete");
+        check(st.replayed.tokens == 8, "2 pages * 4 cells = 8 tokens");
+        check(out.kv.size() == 3, "3 layers in the image");
+        check(out.kv[0].cells == 8, "layer 0 has 8 cells (2 pages)");
+        std::remove(path.c_str());
+    }
+
     std::printf("kv_log_test: %d checks passed\n", checks);
     return 0;
 }
