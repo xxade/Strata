@@ -16063,6 +16063,23 @@ int main(int argc, char** argv) {
             for (const auto& r : recs) bytes += 24 + r.payload.size();
             std::fprintf(stderr, "strata serve: conversation cache: appended %lld cells (%zu KiB, %zu records) to the KV log conv=%08llx\n",
                          (long long) delta_cells, bytes >> 10, recs.size(), (unsigned long long) cid);
+            // the kvmeta side-car: the dialog's running state (live + checkpoints), the KV stays in the log.  Built
+            // from the checkpoints already captured at this checkpoint (checks), meta-only (empty kv).  Written
+            // atomically; a failure here is not fatal (the log still holds the KV, the state is re-captured next).
+            if (!checks.empty()) {
+                strata::core::SavedConversation meta;
+                meta.live = checks.back();          // the deepest checkpoint is the live state
+                meta.live.imgs = checks.back().imgs;
+                for (size_t i = 0; i + 1 < checks.size(); ++i) meta.checkpoints.push_back(checks[i]);
+                meta.kv.clear();                    // the KV stays in the log
+                const std::string mpath = spill.dir() / ("conv-" + std::to_string(cid) + ".kvmeta");
+                std::string merr;
+                if (strata::core::kv_log::kvmeta_write(mpath, meta, lid, merr)) {
+                    // (the state is on disk; a failure to write it is logged but not fatal)
+                } else {
+                    std::fprintf(stderr, "strata serve: conversation cache: the KV log's kvmeta could not write: %s\n", merr.c_str());
+                }
+            }
             return true;
         };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
