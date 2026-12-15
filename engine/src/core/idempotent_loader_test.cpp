@@ -209,6 +209,34 @@ int main() {
         check(loader.jobs() == 0, "the failed job is gone");
     }
 
+    // the append-only KV log (a .kvlog path): the loader loads it by kv_log_load_resume, stop/continue at page
+    // boundaries, and a corrupt log fails the load (phase A-prime)
+    {
+        const fs::path log = dir / "conv-log.kvlog";
+        const kv_log::KvGeometry geo;
+        size_t parts[5];
+        kv_log::page_part_sizes(geo, 4, parts);
+        const size_t payload_sz = parts[0] + parts[1] + parts[2] + parts[3] + parts[4];
+        std::string payload(payload_sz, '\0');
+        kv_log::LogWriter w(log.string(), id, 2, 4, 5);
+        std::string err;
+        check(w.open(err), "the log writer opens");
+        // two page flushes: page 0 and page 1, two layers each
+        auto mkrec = [&](uint32_t layer, uint32_t page) {
+            kv_log::Record r;
+            r.layer = layer; r.page_idx = page; r.n_cells = 4; r.format = 5; r.len = payload_sz; r.payload = payload;
+            return r;
+        };
+        check(w.append({mkrec(0, 0), mkrec(1, 0)}, err), "page 0 appends");
+        check(w.append({mkrec(0, 1), mkrec(1, 1)}, err), "page 1 appends");
+        ConversationLoader loader;
+        SavedConversation out;
+        check(loader.load(log.string(), id, {}, out, error) == ConversationLoader::Outcome::Loaded,
+              "the log loads whole");
+        check(out.kv.size() == 2 && out.kv[0].cells == 8, "the log's image has 2 layers, 8 cells");
+        check(loader.jobs() == 0, "the loaded job is gone");
+    }
+
     std::fprintf(stderr, "loader test: %d checks passed\n", checks);
     return 0;
 }

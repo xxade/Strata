@@ -17,6 +17,7 @@
 #pragma once
 
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/kv_log.hpp"   // the append-only KV log's resumable load (phase A-prime)
 
 #include <cstddef>
 #include <mutex>
@@ -39,9 +40,12 @@ public:
     // Load `path`'s conversation, continuing any earlier stopped job for it.  On Loaded, `out` holds the image
     // (the job's, moved) and the job is erased.  On Stopped/Failed the job's fate is as above; `error` says why
     // on every non-Loaded outcome.  `limits` is the read's limits - its admit/admit_part are the RAM gates.
+    // A `.kvlog` path is the append-only KV log (phase A-prime): it is loaded by kv_log_load_resume, which
+    // stops and continues at page boundaries; a `.session` path is the session file (session_file_load_resume).
     Outcome load(const std::string& path, const SessionFileIdentity& id, const SessionReadLimits& limits,
-                 SavedConversation& out, std::string& error) {
+                 SavedConversation& out, std::string& error, const kv_log::KvGeometry& geo = {}) {
         error.clear();
+        const bool is_log = path.size() >= 6 && path.compare(path.size() - 6, 6, ".kvlog") == 0;
         Job job;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -56,6 +60,35 @@ public:
             job = jobs_.at(path);   // the load works on a copy: a drop() during the long read is honoured below
         }
         std::string err;
+        // The append-only KV log (a .kvlog path): kv_log_load_resume, stop/continue at page boundaries.  A gate
+        // stop is a clean Stopped (the job keeps the progress); a corrupt/identity/IO failure is Failed.
+        if (is_log) {
+            const bool ok = kv_log::kv_log_load_resume(path, id, job.log_st, job.st.image, err, geo, limits);
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = jobs_.find(path);
+            if (it == jobs_.end()) {   // dropped mid-load (a cancel): the progress goes with the job
+                if (ok) out = std::move(job.st.image);
+                error = err;
+                return ok ? Outcome::Loaded : Outcome::Stopped;
+            }
+            if (ok) {
+                job.st.layers_done = job.log_st.replayed.header.n_qsa_layers;
+                job.st.complete = true;
+                out = std::move(job.st.image);
+                jobs_.erase(it);
+                return Outcome::Loaded;
+            }
+            it->second = std::move(job);
+            error = err;
+            // a clean page-boundary stop keeps the job; a real failure (corrupt, identity, IO) drops it
+            const bool real_failure = err.find("identity") != std::string::npos ||
+                err.find("corrupt") != std::string::npos || err.find("CRC") != std::string::npos ||
+                err.find("cannot open") != std::string::npos || err.find("torn") != std::string::npos ||
+                err.find("bad magic") != std::string::npos || err.find("header") != std::string::npos ||
+                err.find("short") != std::string::npos || err.find("past") != std::string::npos;
+            if (real_failure) { jobs_.erase(it); return Outcome::Failed; }
+            return Outcome::Stopped;
+        }
         SessionStatus status;
         const bool ok = session_file_load_resume(path, id, job.st, err, limits, &status);
         std::lock_guard<std::mutex> lk(mu_);
@@ -82,7 +115,10 @@ public:
     size_t held_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
         size_t n = 0;
-        for (const auto& entry : jobs_) n += (size_t) entry.second.st.payload_done;
+        for (const auto& entry : jobs_) {
+            n += (size_t) entry.second.st.payload_done;
+            n += (size_t) entry.second.log_st.payload_done;   // a log job's parsed bytes too
+        }
         return n;
     }
     size_t jobs() const {
@@ -93,7 +129,8 @@ public:
     size_t progress_bytes(const std::string& path) const {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = jobs_.find(path);
-        return it == jobs_.end() ? 0 : (size_t) it->second.st.payload_done;
+        if (it == jobs_.end()) return 0;
+        return (size_t) it->second.st.payload_done + (size_t) it->second.log_st.payload_done;
     }
     // Forget `path`'s job (the caller gave up on the conversation - a cancel, an entry dropped from the SSD
     // tier): its partial layers go with it.  True when a job was there.
@@ -110,6 +147,7 @@ private:
     struct Job {
         SessionFileIdentity id{};
         SessionLoadState st;
+        kv_log::KvLogLoadState log_st;   // the append-only KV log's progress (a .kvlog path)
     };
     mutable std::mutex mu_;
     std::unordered_map<std::string, Job> jobs_;
