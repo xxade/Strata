@@ -15365,6 +15365,17 @@ int main(int argc, char** argv) {
         };
         // P1 (docs/PARKING_REWORK_PLAN.md): whether a park the RAM gates refuse may still land on the SSD tier.
         // The cost rule is the tier's own (SpillCost::worth); the stage check mirrors spill_ready's.
+        // The monitor's tier bar: where the retained conversation state lives right now - the live session's
+        // K/V resident on the GPU (VRAM), the parked snapshots plus the streamed states' host copies (RAM), and
+        // the SSD tier.  One line per request, read by the Control's Conversation cache card.
+        auto log_tiers = [&] {
+            const uint64_t vram = strata::core::qsa_kv_elastic_mapped_bytes();
+            const uint64_t ram = conversations.bytes() + strata::core::qsa_kv_host_bytes();
+            const uint64_t ssd = spill.bytes();
+            std::fprintf(stderr, "strata serve: conversation cache: tiers: vram=%llu MiB, ram=%llu MiB (%zu convs parked), ssd=%llu MiB (%zu on tier)\n",
+                         (unsigned long long) (vram >> 20), (unsigned long long) (ram >> 20), conversations.size(),
+                         (unsigned long long) (ssd >> 20), spill.size());
+        };
         auto spill_worth = [&](size_t tokens, uint64_t bytes) -> bool {
             if (!spill.enabled() || !stages.empty()) return false;
             std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -26108,6 +26119,7 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            log_tiers();
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);

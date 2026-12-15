@@ -198,6 +198,17 @@
         <p class="muted small cc-note" id="cc-note"></p>
       </div>
 
+      <div class="st-card tiers-card" id="tiers-card" hidden>
+        <div class="req-head"><span class="card-title">Conversation tiers</span><span class="muted small" id="tiers-sum"></span></div>
+        <div class="tier-bar" id="tiers-bar">
+          <div class="tier-seg tier-vram" id="tiers-vram" style="width:0%"></div>
+          <div class="tier-seg tier-ram" id="tiers-ram" style="width:0%"></div>
+          <div class="tier-seg tier-ssd" id="tiers-ssd" style="width:0%"></div>
+        </div>
+        <dl class="facts" id="tiers-facts"></dl>
+        <p class="muted small" id="tiers-note">Where the retained conversation state lives: the live session's K/V resident on the GPU, parked snapshots and host K/V copies in RAM, the SSD tier. Updated per request.</p>
+      </div>
+
       <div class="st-card mcp-card" id="mcp-card" hidden>
         <div class="req-head"><span class="card-title">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
         <div class="mcp-list" id="mcp-list"></div>

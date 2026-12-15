@@ -126,3 +126,10 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-toast--warn .st-icon{color:var(--st-warn)}
 .st-toast--error .st-icon{color:var(--st-danger)}
 .st-toasts{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:10px;z-index:50}
+
+/* The Conversation tiers card: a three-colour stacked bar (VRAM / RAM / SSD shares of the retained state) */
+.tier-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; margin: 10px 0 6px; background: rgba(128, 128, 128, 0.25); }
+.tier-seg { height: 100%; transition: width 0.4s ease; }
+.tier-vram { background: #2dd4a7; }
+.tier-ram { background: #4aa3ff; }
+.tier-ssd { background: #f5a623; }

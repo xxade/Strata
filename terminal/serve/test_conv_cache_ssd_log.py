@@ -73,6 +73,14 @@ class SsdTierLog(unittest.TestCase):
         self.assertEqual(st["ssd_cap_mib"], 32768)
         self.assertEqual((st["ssd_count"], st["ssd_mib"]), (6, 18746))
 
+    def test_the_tiers_line_feeds_the_stacked_bar(self):
+        TIER = ("strata serve: conversation cache: tiers: vram=4096 MiB, ram=3291 MiB (2 convs parked), "
+                "ssd=9376 MiB (3 on tier)\n")
+        st = self.poll_lines(TIER)
+        self.assertEqual((st["tiers_vram_mib"], st["tiers_ram_mib"], st["tiers_ram_convs"]), (4096, 3291, 2))
+        self.assertEqual((st["tiers_ssd_mib"], st["tiers_ssd_convs"]), (9376, 3))
+        self.assertIsNotNone(st["tiers_at"])
+
     def test_no_tier_line_turns_the_card_off(self):
         st = self.poll_lines(SSD_ON, NO_TIER)
         self.assertFalse(st["ssd_on"])

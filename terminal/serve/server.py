@@ -701,6 +701,9 @@ class ConvCacheLog:
                            r"the request does not wait for the disk")
     SSD_FORCED = re.compile(r"conversation cache: (?:RAM budget short|physical RAM admission short)")
     SSD_TAKEN = re.compile(r"conversation cache: took (\d+) tokens back from the SSD writer")
+    # the per-request tier line (the monitor's three-colour bar): where the retained state lives right now
+    TIERS = re.compile(r"conversation cache: tiers: vram=(\d+) MiB, ram=(\d+) MiB \((\d+) convs parked\), "
+                       r"ssd=(\d+) MiB \((\d+) on tier\)")
     SSD_FAILED = re.compile(r"conversation cache: could not spill (\d+) tokens")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
@@ -725,7 +728,9 @@ class ConvCacheLog:
                       "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0,
                       "ssd_on": False, "ssd_cap_mib": 0, "ssd_count": 0, "ssd_mib": 0.0, "ssd_writes": 0, "ssd_reads": 0,
                       "ssd_queued": 0, "ssd_forced": 0, "ssd_taken": 0, "ssd_failed": 0,
-                      "last_ssd_write": None, "last_ssd_read": None}
+                      "last_ssd_write": None, "last_ssd_read": None,
+                      "tiers_vram_mib": None, "tiers_ram_mib": None, "tiers_ram_convs": None,
+                      "tiers_ssd_mib": None, "tiers_ssd_convs": None, "tiers_at": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -809,6 +814,13 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                continue
+            m = self.TIERS.search(line)
+            if m:
+                st = self.state
+                st["tiers_vram_mib"], st["tiers_ram_mib"], st["tiers_ram_convs"] = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                st["tiers_ssd_mib"], st["tiers_ssd_convs"] = int(m.group(4)), int(m.group(5))
+                st["tiers_at"] = now
                 continue
             m = self.SSD_ON.search(line)
             if m:

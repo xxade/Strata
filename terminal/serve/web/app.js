@@ -406,7 +406,7 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") renderConvCache(m.conversation_cache);
+  if (tab === "monitor") { renderConvCache(m.conversation_cache); renderTiers(m.conversation_cache); }
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -445,6 +445,24 @@ function renderConvCache(c) {
     ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
     : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).")
     + (c.ssd_on ? " A conversation too big for the RAM budget is written to the SSD tier instead of being dropped, and comes back in seconds." : "");
+}
+
+function renderTiers(c) {
+  const card = $("tiers-card");
+  if (!c || c.tiers_vram_mib == null) { card.hidden = true; return; }   // an older engine or server
+  card.hidden = false;
+  const v = c.tiers_vram_mib, r = c.tiers_ram_mib, s = c.tiers_ssd_mib;
+  const total = v + r + s;
+  const pct = (x) => (total ? `${(100 * x) / total}%` : "0%");
+  $("tiers-vram").style.width = pct(v);
+  $("tiers-ram").style.width = pct(r);
+  $("tiers-ssd").style.width = pct(s);
+  $("tiers-sum").textContent = total ? `${gb(total * 1048576)} across the three tiers` : "nothing retained yet";
+  facts($("tiers-facts"), [
+    ["VRAM (live K/V)", `${gb(v * 1048576)} resident on the GPU`],
+    ["RAM", `${gb(r * 1048576)} (${fmt(c.tiers_ram_convs || 0)} conversations parked + host K/V copies)`],
+    ["SSD", `${gb(s * 1048576)} (${fmt(c.tiers_ssd_convs || 0)} on the tier)`],
+  ]);
 }
 
 function renderTotals(t) {
