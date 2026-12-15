@@ -15423,11 +15423,19 @@ int main(int argc, char** argv) {
             const uint64_t ram = conversations.bytes() + strata::core::qsa_kv_host_bytes();
             const uint64_t ssd = spill.bytes();
             // the Memory State section (bytes): the VRAM the weights and the expert cache hold, the KV the live
-            // dialog holds; the machine RAM, the live dialog's host copy, the parked snapshots, the loader's jobs
+            // dialog holds; the machine RAM, the live dialog's host copy, the parked snapshots, the loader's jobs.
+            // Layer split: every stage's own arena and cache.  One card: the dense weight arena (+ the native dense
+            // projections) and the single expert cache.  (The drafter's weights and the session state are not in
+            // here - they land in the bar's residual.)
             uint64_t weights = 0, experts = 0;
-            for (const auto& st : stages) {
-                weights += st->arena_bytes;
-                experts += (uint64_t) std::max<int64_t>(0, st->cache.bytes());
+            if (!stages.empty()) {
+                for (const auto& st : stages) {
+                    weights += st->arena_bytes;
+                    experts += (uint64_t) std::max<int64_t>(0, st->cache.bytes());
+                }
+            } else {
+                weights = pool_bytes + native_dense.weight_bytes();
+                experts = (uint64_t) std::max<int64_t>(0, xcache.bytes());
             }
             uint64_t vram_total = 0, vram_free = 0;
             if (cudaMemGetInfo(&vram_free, &vram_total) != cudaSuccess) { vram_total = vram_free = 0; cudaGetLastError(); }

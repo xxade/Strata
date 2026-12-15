@@ -434,13 +434,15 @@ function renderMemoryState(c) {
     c.parked ? `${fmt(c.parked)} parked` : null,
     m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
   ].filter(Boolean).join(" · ");
-  // VRAM: weights + expert cache + the active dialog's KV + free
+  // VRAM: weights + expert cache + the active dialog's KV + the residual (drafter, session, activations) + free
   const v_used = Math.max(0, m.vram_total - m.vram_free);
+  const vram_other = Math.max(0, m.vram_total - m.weights - m.experts - m.kv_live - m.vram_free);
   memBar($("mem-vram-bar"), [
     {k: "weights", v: m.weights, t: "weights"},
     {k: "experts", v: m.experts, t: "expert cache"},
     {k: "live", v: m.kv_live, t: "active dialog K/V"},
-    {k: "free", v: Math.max(0, m.vram_total - m.weights - m.experts - m.kv_live), t: "free"},
+    {k: "other", v: vram_other, t: "drafter, session state, activations"},
+    {k: "free", v: m.vram_free, t: "free"},
   ], m.vram_total || 1);
   $("mem-vram-text").textContent = `${gb(v_used)} / ${gb(m.vram_total)}`;
   // RAM: the live dialog's host copy + the parked cache + the preloads + everything else + free
