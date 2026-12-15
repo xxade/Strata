@@ -238,9 +238,64 @@ void publication_allocation_failures() {
 }
 }
 
+// The idempotent mode's RAM priority (docs/IDEMPOTENT_CACHE_MODE.md): the serve loop's queued[0] is protected
+// from eviction - the oldest UNPROTECTED entry goes first, and a load that needs more than the unprotected RAM
+// refuses with the protected entry still in place.
+void protect_test() {
+    // one identically-shaped image's exact bytes (the budget below is built from them)
+    size_t one = 0;
+    {
+        ConversationCache probe(1u << 20, 4);
+        check(probe.put(image({1, 2, 3})), "the probe parks one image");
+        one = probe.find(1)->bytes();
+        check(one > 0, "the image has bytes");
+    }
+    ConversationCache cache(3 * one, 4);
+    std::vector<std::vector<int32_t>> evicted;
+    cache.set_evict_sink([&](SavedConversation&& v) { evicted.push_back(v.live.ids); });
+    check(cache.put(image({1, 2, 3})) && cache.put(image({4, 5, 6})) && cache.put(image({7, 8, 9})),
+          "three conversations park at the exact budget");
+    check(cache.size() == 3 && cache.bytes() == 3 * one, "the cache holds all three");
+    const uint64_t a = cache.best(std::vector<int32_t>{1, 2, 3, 90}, {}, true).serial;
+    const uint64_t b = cache.best(std::vector<int32_t>{4, 5, 6, 90}, {}, true).serial;
+    const uint64_t c = cache.best(std::vector<int32_t>{7, 8, 9, 90}, {}, true).serial;
+    check(a != 0 && b != 0 && c != 0 && a != b && b != c, "the serials are distinct");
+
+    // queued[0] is A (the oldest): its bytes are not evictable, the oldest evictable is B
+    cache.protect({a});
+    check(cache.is_protected(a) && !cache.is_protected(b) && !cache.is_protected(c) && cache.protected_count() == 1,
+          "protect marks the queue");
+    check(cache.evictable_bytes() == 2 * one && cache.oldest_evictable_bytes() == one,
+          "the protected bytes are not evictable");
+
+    // the oldest unprotected entry (B) goes to the sink; A stays
+    check(cache.make_room(one), "room is made without touching the protected entry");
+    check(cache.evictions() == 1 && evicted.size() == 1 && evicted[0] == std::vector<int32_t>({4, 5, 6}),
+          "the oldest unprotected entry went to the sink");
+    check(cache.find(a) != nullptr && cache.find(b) == nullptr && cache.find(c) != nullptr,
+          "A and C stay, B went");
+
+    // a room need bigger than the unprotected RAM refuses with nothing evicted (A still in place)
+    const size_t evictions_before = cache.evictions();
+    check(!cache.make_room(3 * one), "a room over the budget refuses");
+    check(cache.evictions() == evictions_before && cache.find(a) != nullptr && cache.find(c) != nullptr,
+          "the refusal evicts nothing and keeps the protected entry");
+
+    // the protect set is the serve loop's to refresh: protecting C instead leaves A evictable again
+    cache.protect({c});
+    check(!cache.is_protected(a) && cache.is_protected(c) && cache.protected_count() == 1,
+          "protect replaces the set");
+    cache.unprotect_all();
+    check(cache.protected_count() == 0 && cache.evictable_bytes() == cache.bytes(),
+          "after unprotect everything is evictable");
+    check(cache.make_room(2 * one), "with nothing protected the oldest goes");
+    check(cache.find(a) == nullptr && cache.evictions() == 2, "A went once unprotected");
+}
+
 int main() {
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
+    protect_test();
     {
         ConversationCache cache(1u << 20, 2);
         const std::vector<int32_t> live = {1, 2, 3, 4, 9};

@@ -493,6 +493,21 @@ public:
     void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
     void unguard() { guarded_ = 0; }
     bool guard_blocked() const { return guard_blocked_; }
+    // The idempotent mode's RAM priority (docs/IDEMPOTENT_CACHE_MODE.md): the serve loop's queued conversations
+    // are what the RAM is for next - the entries whose serials are protected never go (drop_oldest, make_room's
+    // stays and the evictable counters alike), beside the pinned shared prefixes and the guarded donor.  The set
+    // is the serve loop's to manage: it mirrors the queue and refreshes it when the queue changes.  Empty in the
+    // legacy mode: no behaviour change there.
+    void protect(const std::vector<uint64_t>& serials) {
+        protected_.clear();
+        for (uint64_t s : serials)
+            if (s != 0 && std::find(protected_.begin(), protected_.end(), s) == protected_.end()) protected_.push_back(s);
+    }
+    void unprotect_all() { protected_.clear(); }
+    bool is_protected(uint64_t serial) const {
+        return std::find(protected_.begin(), protected_.end(), serial) != protected_.end();
+    }
+    size_t protected_count() const { return protected_.size(); }
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
 
@@ -500,7 +515,9 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) {
+            return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_) || is_protected(serials_[i]);
+        };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -547,7 +564,8 @@ public:
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+            if (!entries_[i].pinned() && !is_protected(serials_[i]) && !(guarded_ != 0 && serials_[i] == guarded_))
+                return entries_[i].bytes();
         return 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
@@ -556,7 +574,8 @@ public:
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!entries_[i].pinned() && !is_protected(serials_[i]) && !(guarded_ != 0 && serials_[i] == guarded_))
+                n += entries_[i].bytes();
         return n;
     }
 
@@ -758,9 +777,10 @@ private:
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // the oldest entry that holds no pinned shared prefix, is not protected (the serve loop's queue) and is
+        // not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (entries_[i].pinned() || is_protected(serials_[i]) || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i].bytes();
             SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
             erase(i);
@@ -779,6 +799,7 @@ private:
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
+    std::vector<uint64_t> protected_;   // the serve loop's queue (idempotent mode): these serials are never evicted
     bool guard_blocked_ = false;
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
