@@ -434,12 +434,12 @@ function renderMemoryState(c) {
     c.parked ? `${fmt(c.parked)} parked` : null,
     m.loader_jobs ? `${fmt(m.loader_jobs)} preload${m.loader_jobs > 1 ? "s" : ""}` : null,
   ].filter(Boolean).join(" · ");
-  // VRAM: weights + expert cache + the active dialog's KV + the residual (drafter, session, activations) + free
+  // VRAM: the model's weights (the dense arena + the expert arena - where this engine keeps the expert weights),
+  // the active dialog's KV, the residual (drafter, session, activations) and the true free
   const v_used = Math.max(0, m.vram_total - m.vram_free);
   const vram_other = Math.max(0, m.vram_total - m.weights - m.experts - m.kv_live - m.vram_free);
   memBar($("mem-vram-bar"), [
-    {k: "weights", v: m.weights, t: "weights"},
-    {k: "experts", v: m.experts, t: "expert cache"},
+    {k: "weights", v: m.weights + m.experts, t: `weights (dense ${gb(m.weights)} + expert arena ${gb(m.experts)})`},
     {k: "live", v: m.kv_live, t: "active dialog K/V"},
     {k: "other", v: vram_other, t: "drafter, session state, activations"},
     {k: "free", v: m.vram_free, t: "free"},
@@ -457,7 +457,7 @@ function renderMemoryState(c) {
   $("mem-ram-text").textContent = `${gb(m.ram_total - m.ram_avail)} / ${gb(m.ram_total)}`;
   $("mem-legend").innerHTML = [
     ["live", "active dialog"], ["cache", "parked cache"], ["preload", "preload"],
-    ["weights", "weights"], ["experts", "expert cache"], ["other", "other"], ["free", "free"],
+    ["weights", "weights"], ["other", "other"], ["free", "free"],
   ].map(([k, t]) => `<span class="mem-legend__item"><span class="mem-seg mem-seg--${k}"></span>${t}</span>`).join("");
   renderMemConvs(c);
 }
