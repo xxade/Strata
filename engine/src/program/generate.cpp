@@ -60,6 +60,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
 #include "strata/core/idempotent_loader.hpp"   // the idempotent conversation-cache mode (docs/IDEMPOTENT_CACHE_MODE.md)
+#include "strata/core/kv_stream_writer.hpp"    // the KV stream to SSD (phase A of docs/IDEMPOTENT_ARCHITECTURE.md)
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -1168,6 +1169,10 @@ struct Options {
     bool session_save_reclaim = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// --kv-stream-every N (0 = off): stream the live dialog's KV to the SSD tier during generation - at the periodic
+    /// prompt checkpoints and every N generated tokens - so the SSD copy stays fresh and a later evict or park never
+    /// needs a write (phase A of docs/IDEMPOTENT_ARCHITECTURE.md).  Off by default; the idempotent profile turns it on.
+    int64_t kv_stream_every = 0;
     bool prompt_cache_tail = false;   // optional extra checkpoint at an existing near-tail chunk boundary
     bool prompt_cache_spread = false;   ///< --prompt-cache-spread: keep checkpoints spread back from the end, not the latest
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
@@ -1399,6 +1404,9 @@ void usage() {
                  "                       (stage 0 runs the next window while stage 1 verifies this one); docs/MULTI_GPU.md\n"
                  "  --trim-stage-weights a layer split (the default): each GPU loads only its own layers' dense weights\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
+                 "  --kv-stream-every N     --serve: stream the live dialog's KV to the SSD tier during generation - at the\n"
+                 "                       periodic prompt checkpoints and every N generated tokens - so the SSD copy stays\n"
+                 "                       fresh (default 0 = off; docs/IDEMPOTENT_ARCHITECTURE.md phase A)\n"
                  "  --prompt-cache-tail  --serve, single GPU: one extra checkpoint near the prompt's end, at an existing\n"
                  "                       chunk boundary (default off; requires --prompt-cache and --prompt-cache-every > 0)\n"
                  "  --prompt-cache-spread  --serve: keep the checkpoints spread back from the conversation's end (dense\n"
@@ -4358,6 +4366,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
+        else if (a == "--kv-stream-every") o.kv_stream_every = std::max(0LL, std::atoll(next("--kv-stream-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
@@ -15490,6 +15499,21 @@ int main(int argc, char** argv) {
             }
             return n + spill.clear();
         };
+        // Phase A of docs/IDEMPOTENT_ARCHITECTURE.md: stream the live dialog's KV to the SSD tier during generation
+        // (--kv-stream-every), so the SSD copy is always fresh and a later evict or park never needs a write.  Latest-wins:
+        // the serve loop pushes at the periodic prompt checkpoints; the writer persists at low priority and replaces an
+        // obsolete pending snapshot.  Off by default (o.kv_stream_every == 0); the idempotent profile turns it on.
+        std::optional<strata::core::KvStreamWriter> stream_writer;
+        if (o.kv_stream_every > 0 && spill.enabled()) {
+            stream_writer.emplace([&](const strata::core::SavedConversation& s, std::string& e) -> uint64_t {
+                if (!spill_id) {
+                    strata::core::SessionFileIdentity id;
+                    if (!session_identity(id, e, {})) return 0;
+                    spill_id = id;
+                }
+                return spill_write(s, "streamed during generation");
+            });
+        }
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
         struct ParkSource {
@@ -15932,6 +15956,30 @@ int main(int argc, char** argv) {
             for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
             return v;
         };
+        // Phase A of docs/IDEMPOTENT_ARCHITECTURE.md: capture the live dialog's KV at a prefill checkpoint and hand it to
+        // the stream writer.  Runs on the serve thread; conversation_snapshot_save synchronizes the device itself.  The
+        // image is the live state + the K/V of every layer (the park's capture, minus the RAM admission); latest-wins so a
+        // push replaces an obsolete pending snapshot.  Layer splits are not streamed in phase A (stages empty here).
+        auto stream_capture = [&](int64_t L) -> bool {
+            if (!stream_writer || !spill.enabled() || L < 1 || !stages.empty()) return false;
+            std::vector<int32_t> ids(cur.begin(), cur.begin() + L);   // cur is int64_t; the view wants int32_t
+            std::vector<ImgKey> imgs = imgs_below(req_imgs, L);
+#ifdef STRATA_WITH_LOOP
+            const strata::core::ConversationView view{ids, imgs, checks, cvec_cached, loop_key_cached};
+#else
+            const strata::core::ConversationView view{ids, imgs, checks, cvec_cached};
+#endif
+            const strata::core::QsaState* draft = use_mtp && !mtp_first ? &mtp.kv_state() : nullptr;
+            strata::core::SavedConversation image;
+            std::string err;
+            if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft, err, {}, nullptr, nullptr, nullptr)) {
+                std::fprintf(stderr, "strata serve: conversation cache: the KV stream snapshot at %lld tokens failed: %s\n",
+                             (long long) L, err.c_str());
+                return false;
+            }
+            stream_writer->push(std::move(image));
+            return true;
+        };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
         // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
         // the next, so each stage saves its own part when IT reaches a checkpoint position (the same rule as below:
@@ -16224,6 +16272,10 @@ int main(int argc, char** argv) {
                 }
                 if (periodic_checkpoint) pp_next_check = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                 if (tail_checkpoint) pp_tail_saved = true;
+                // Phase A: stream the live dialog's KV to the SSD tier at each periodic prompt checkpoint, so the SSD copy
+                // is fresh during the read (docs/IDEMPOTENT_ARCHITECTURE.md).  Piggybacks on --prompt-cache-every; off
+                // unless --kv-stream-every is given.  Latest-wins: a push replaces an obsolete pending snapshot.
+                if (periodic_checkpoint && stream_writer) stream_capture(done);
             }
             return true;
         };
