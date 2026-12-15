@@ -213,6 +213,106 @@ int main() {
         std::remove(path.c_str());
     }
 
+    // 8. FULL byte-exact round-trip: a unique pattern per (layer, page, part), written then loaded, every buffer
+    //    compared byte for byte.  This catches a wrong part order, a wrong offset, a wrong page index or a wrong
+    //    supersede - the data-correctness proof the wire-in needs before a restore can trust the log.
+    {
+        const std::string path = tmp_path("kvlog_test7.kvlog");
+        std::remove(path.c_str());
+        const kl::KvGeometry geo;
+        const uint32_t n_layers = 3;
+        const uint32_t n_pages = 4;
+        size_t parts[5];
+        kl::page_part_sizes(geo, 4, parts);
+        // a deterministic pattern per (layer, page, part): byte = layer*100 + page*10 + part (distinct everywhere)
+        auto pattern = [&](uint32_t layer, uint32_t page, int part, size_t n) {
+            std::string s(n, uint8_t(layer * 100 + page * 10 + part));
+            return s;
+        };
+        // build the expected per-layer buffers and the log records
+        std::vector<std::array<std::string, 5>> expect(n_layers);   // [layer][part] = expected bytes
+        std::vector<kl::Record> recs;
+        for (uint32_t page = 0; page < n_pages; ++page) {
+            for (uint32_t layer = 0; layer < n_layers; ++layer) {
+                std::string payload;
+                for (int part = 0; part < 5; ++part) {
+                    std::string p = pattern(layer, page, part, parts[part]);
+                    expect[layer][part] += p;       // concatenate the pages in order
+                    payload += p;
+                }
+                kl::Record r;
+                r.layer = layer; r.page_idx = page; r.n_cells = 4; r.format = 5;
+                r.len = (uint32_t) payload.size(); r.payload = payload;
+                recs.push_back(r);
+            }
+        }
+        kl::LogWriter w(path, id, n_layers, 4, 5);
+        std::string err;
+        check(w.open(err), "the writer opens: " + err);
+        check(w.append(recs, err), "the records append: " + err);
+        // load and compare every buffer byte for byte
+        kl::KvLogLoadState st;
+        SavedConversation out;
+        check(kl::kv_log_load_resume(path, id, st, out, err, geo), "the load succeeds: " + err);
+        check(out.kv.size() == n_layers, "all layers loaded");
+        for (uint32_t layer = 0; layer < n_layers; ++layer) {
+            const ConversationKv& kv = out.kv[layer];
+            const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+            for (int part = 0; part < 5; ++part) {
+                const std::string& want = expect[layer][part];
+                check(bufs[part]->size() == want.size(), "layer " + std::to_string(layer) + " part " + std::to_string(part) + " size");
+                // byte-exact compare via visit
+                bool exact = (bufs[part]->size() == want.size());
+                if (exact) {
+                    bufs[part]->visit(0, want.size(), [&](const uint8_t* p, size_t cnt, size_t at) {
+                        if (std::memcmp(p, want.data() + at, cnt) != 0) exact = false;
+                        return true;
+                    });
+                }
+                check(exact, "layer " + std::to_string(layer) + " part " + std::to_string(part) + " bytes exact");
+            }
+        }
+        std::remove(path.c_str());
+    }
+
+    // 9. the kvmeta side-car + join: write a running state (meta-only session file) and a KV log, join them, and
+    //    check the result carries the meta's live state with the log's KV
+    {
+        const std::string log_path = tmp_path("kvlog_test8.kvlog");
+        const std::string meta_path = tmp_path("kvlog_test8.kvmeta");
+        std::remove(log_path.c_str());
+        std::remove(meta_path.c_str());
+        // the running state: a meta-only SavedConversation (live ids, no KV)
+        SavedConversation meta;
+        meta.live.ids = {10, 20, 30, 40, 50, 60, 70, 80};   // 8 tokens (2 pages of 4)
+        meta.live.imgs = {{3, 0xaabbccddeeff0011ull}};
+        std::string err;
+        check(kl::kvmeta_write(meta_path, meta, id, err), "the kvmeta writes: " + err);
+        check(fs::exists(meta_path), "the kvmeta file exists");
+        // the KV log: 2 pages, 2 layers
+        const kl::KvGeometry geo;
+        size_t parts[5];
+        kl::page_part_sizes(geo, 4, parts);
+        const size_t payload_sz = parts[0] + parts[1] + parts[2] + parts[3] + parts[4];
+        std::string payload(payload_sz, '\0');
+        size_t po = 0;
+        for (int i = 0; i < 5; ++i) { std::fill(payload.begin() + po, payload.begin() + po + parts[i], uint8_t('A' + i)); po += parts[i]; }
+        kl::LogWriter w(log_path, id, 2, 4, 5);
+        check(w.open(err), "the log opens: " + err);
+        check(w.append({rec(0, 0, 4, payload), rec(1, 0, 4, payload), rec(0, 1, 4, payload), rec(1, 1, 4, payload)}, err),
+              "the log appends: " + err);
+        // join
+        SavedConversation joined;
+        check(kl::kv_join(log_path, meta_path, id, geo, joined, err), "the join succeeds: " + err);
+        check(joined.live.ids.size() == 8, "the joined live ids come from the kvmeta");
+        check(joined.live.ids[0] == 10 && joined.live.ids[7] == 80, "the live ids are the kvmeta's");
+        check(joined.kv.size() == 2, "the joined KV comes from the log (2 layers)");
+        check(joined.kv[0].cells == 8, "the joined KV has 8 cells (2 pages)");
+        check(joined.live.imgs.size() == 1 && joined.live.imgs[0].start == 3, "the live images come from the kvmeta");
+        std::remove(log_path.c_str());
+        std::remove(meta_path.c_str());
+    }
+
     std::printf("kv_log_test: %d checks passed\n", checks);
     return 0;
 }

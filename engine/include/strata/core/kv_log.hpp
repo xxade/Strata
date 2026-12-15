@@ -447,5 +447,49 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
     return true;
 }
 
+// ---- the kvmeta side-car: the dialog's running state (live + checkpoints), NOT the KV ----
+// The log holds the KV page deltas; the running state (GDN, ple, tails, dead, block_pos + the token ids and picture
+// keys) lives in a side-car session file `<serial>.kvmeta` - an ordinary session file with the K/V empty.  It is
+// written atomically (session_file_write's guarded rename) and refreshed at checkpoint boundaries, so a dialog on
+// disk is the pair: kvmeta (the state) + kvlog (the KV).  The join reader assembles the two into one SavedConversation.
+
+// Writes the dialog's running state to `<serial>.kvmeta` (a meta-only session file: live + checkpoints, empty KV).
+// `meta` carries the running state (its kv must be empty); `id` binds it to the engine build.  Returns false on a
+// failed write (the old kvmeta stays).
+inline bool kvmeta_write(const std::string& path, const SavedConversation& meta, const SessionFileIdentity& id,
+                        std::string& error) {
+    if (!meta.kv.empty()) { error = "kvmeta: the running-state image must carry no K/V"; return false; }
+    size_t bytes = 0;
+    return session_file_write(path, meta, id, bytes, error);
+}
+
+// Reads the kvmeta side-car back (the running state; its KV is empty).  False on a failure (the caller re-prefills).
+inline bool kvmeta_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& out,
+                       std::string& error, const SessionReadLimits& limits = {}) {
+    size_t bytes = 0;
+    return session_file_read(path, id, out, bytes, error, limits);
+}
+
+// Joins the pair into one SavedConversation: the kvmeta's running state (live + checkpoints) with the log's KV
+// (assembled per layer from the page records).  `log_path` is the .kvlog, `meta_path` the .kvmeta.  The result's
+// live ids come from the kvmeta (the real token ids); the KV comes from the log.  False on a failure.
+inline bool kv_join(const std::string& log_path, const std::string& meta_path, const SessionFileIdentity& id,
+                    const KvGeometry& geo, SavedConversation& out, std::string& error,
+                    const SessionReadLimits& limits = {}) {
+    SavedConversation meta;
+    if (!kvmeta_read(meta_path, id, meta, error, limits)) return false;
+    if (!meta.kv.empty()) { error = "kvmeta: unexpected K/V in the side-car"; return false; }
+    // load the KV from the log
+    KvLogLoadState st;
+    SavedConversation kv_image;
+    if (!kv_log_load_resume(log_path, id, st, kv_image, error, geo, limits)) return false;
+    // join: the meta's running state + the log's KV
+    out = std::move(meta);
+    out.kv = std::move(kv_image.kv);
+    // the live ids: the kvmeta's (the real token ids), extended to the log's token count if the log is longer
+    if (st.replayed.tokens > out.live.ids.size()) out.live.ids.resize(st.replayed.tokens, 0);
+    return true;
+}
+
 }  // namespace kv_log
 }  // namespace strata::core
