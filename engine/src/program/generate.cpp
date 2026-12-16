@@ -21657,15 +21657,22 @@ int main(int argc, char** argv) {
                             try_prefix((int64_t) ((uint64_t) o.conversation_restore_mib << 20) * (int64_t) sp_entry->live.ids.size() /
                                        (int64_t) std::max<uint64_t>(sp_entry->bytes, 1));
                         // P5: RAM held by other parked snapshots is the cheapest thing to move.  When the host
-                        // cannot admit the whole image, evict the oldest RAM snapshots to the SSD tier (the sink
-                        // writes them in the background, off this request's path) so this one reads back whole;
-                        // an evicted one reads back from the SSD in a few seconds when it is asked for.  With
-                        // nothing left to evict the prefix path below takes over.
+                        // cannot admit the whole image, evict the oldest RAM snapshots to the SSD tier so this one
+                        // reads back whole.  The current request is the highest priority: an evicted conversation
+                        // reads back from the SSD in a few seconds when it is asked for.  Synchronous eviction
+                        // (take_oldest_for + spill_put on this thread) so the RAM is freed BEFORE the read below,
+                        // not after a background write finishes.  With nothing left to evict the prefix path takes over.
                         if (!from_ssd && limits_ok && conversations.size() > 0 && sp_entry->bytes > 0) {
-                            const auto mem5 = strata::core::sample_host_memory();
-                            if (mem5 && !strata::core::conversation_memory_admit(
-                                    std::optional<uint64_t>(mem5->available), sp_entry->bytes, floor))
-                                conversations.make_room(sp_entry->bytes, 0);
+                            while (conversations.size() > 0) {
+                                const auto mem5 = strata::core::sample_host_memory();
+                                if (!mem5) break;
+                                if (strata::core::conversation_memory_admit(
+                                        std::optional<uint64_t>(mem5->available), sp_entry->bytes, floor))
+                                    break;   // enough RAM now: stop evicting
+                                strata::core::SavedConversation victim;
+                                if (!conversations.take_oldest_for(victim)) break;   // nothing evictable left
+                                spill_put(victim, "evicted to make room for the current request");
+                            }
                         }
                         if (!from_ssd && limits_ok)
                             std::fprintf(stderr, "strata serve: conversation cache: loading conv=%08llx from the SSD tier\n",

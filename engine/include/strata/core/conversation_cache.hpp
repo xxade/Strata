@@ -544,6 +544,22 @@ public:
         release_free_heap();
         return true;
     }
+    // Take the oldest evictable entry OUT of the cache without going through the sink: the caller spills it
+    // synchronously (spill_put) so the RAM is freed before the caller's next allocation.  Same rule as
+    // drop_oldest (no pinned shared prefix, not the guarded donor); the entry is moved to `out` and erased.
+    // False when none can go (empty, or only pinned/guarded entries left).
+    bool take_oldest_for(SavedConversation& out) {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            bytes_ -= entries_[i].bytes();
+            out = std::move(entries_[i]);
+            erase(i);
+            ++evictions_;
+            release_free_heap();
+            return true;
+        }
+        return false;
+    }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
