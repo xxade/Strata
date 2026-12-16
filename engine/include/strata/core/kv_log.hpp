@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -625,10 +626,14 @@ inline bool kv_join(const std::string& log_path, const std::string& meta_path, c
     return true;
 }
 
-// ---- async writer: FIFO queue + worker thread, latest-wins ----
-// The serve thread hands off a flush (records + meta + cid) to the queue and returns immediately; the worker
-// writes to SSD in the background.  A new flush supersedes a pending one (latest-wins: the worker drops the
-// obsolete job).  wait_idle() blocks until the queue is empty (the last flush is on disk).
+// ---- async writer: FIFO queue + worker thread, every flush written in order ----
+// The serve thread hands off a flush (records + meta + cid) to a FIFO queue and returns immediately; the worker
+// writes to SSD in the background, in order.  NO flush is ever dropped: the log carries page DELTAS (only the cells
+// since the last flushed page), so a dropped job would leave a permanent hole in the log - the replay would assemble
+// shifted K/V, the cell count would mismatch layout(live.ids) and the restore would refuse the pair.  The queue is
+// unbounded; a flush is ~200 MiB and lands once per checkpoint period (~2.4 s at the live model's speed), so the
+// backlog stays at most one flush deep in practice.  wait_idle() blocks until the queue is empty (the last flush is
+// on disk).
 struct AsyncFlush {
     uint64_t cid;
     std::string log_path;
@@ -648,34 +653,37 @@ public:
     AsyncWriter() : stopped_(false) { worker_ = std::thread(&AsyncWriter::run, this); }
     ~AsyncWriter() { stop(); }
 
-    // hand off a flush; returns immediately.  A new flush supersedes a pending one (latest-wins).
+    // hand off a flush; returns immediately.  The job joins the tail of the queue; the worker writes the jobs in
+    // order (the log's page deltas must land in page order - a dropped or reordered job corrupts the log).
     void push(AsyncFlush job) {
-        std::lock_guard<std::mutex> lk(mu_);
-        pending_ = std::move(job);
-        has_pending_ = true;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(std::move(job));
+        }
         cv_.notify_one();
     }
 
     // block until the queue is empty and the worker is idle (the last flush is on disk)
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this] { return !has_pending_; });
+        cv_.wait(lk, [this] { return queue_.empty() && !writing_; });
     }
 
-    // stop the worker (joins the thread); any pending flush is dropped
+    // stop the worker (joins the thread); any queued flush is written first (a delta log must not lose its tail),
+    // then the worker exits
     void stop() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             stopped_ = true;
-            cv_.notify_one();
         }
+        cv_.notify_one();
         if (worker_.joinable()) worker_.join();
     }
 
     // stats
-    size_t pending_count() {
+    size_t queue_depth() {
         std::lock_guard<std::mutex> lk(mu_);
-        return has_pending_ ? 1 : 0;
+        return queue_.size();
     }
 
 private:
@@ -684,19 +692,24 @@ private:
             AsyncFlush job;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this] { return stopped_ || has_pending_; });
-                if (stopped_) return;
-                job = std::move(pending_);
-                has_pending_ = false;
+                cv_.wait(lk, [this] { return stopped_ || !queue_.empty(); });
+                if (queue_.empty() && stopped_) return;   // drained and asked to stop
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                writing_ = true;
             }
             // write the job (on the worker thread, not the serve thread)
             write_job(job);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                writing_ = false;
+            }
         }
     }
 
     void write_job(const AsyncFlush& job) {
         std::string err;
-        // open the log if needed
+        // open the log if needed (the first flush of a dialog writes the header; every later one only appends)
         if (!job.opened) {
             LogWriter w(job.log_path, job.id, job.n_layers, job.page_cells, job.format);
             if (!w.open(err)) {
@@ -727,8 +740,8 @@ private:
     std::thread worker_;
     std::mutex mu_;
     std::condition_variable cv_;
-    AsyncFlush pending_;
-    bool has_pending_ = false;
+    std::deque<AsyncFlush> queue_;
+    bool writing_ = false;   // a job is being written (wait_idle must see the queue drained AND the write done)
     bool stopped_;
 };
 
