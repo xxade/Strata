@@ -16032,6 +16032,26 @@ int main(int argc, char** argv) {
                     rec.payload = std::move(payload);
                     recs.push_back(std::move(rec));
                 }
+                // the draft (MTP) layer's K/V rides after the main layers, as the session file's does: a restore
+                // validates kv.size() == owned_qsa + (draft ? 1 : 0), so the log must carry it too
+                if (use_mtp && !mtp_first) {
+                    strata::core::ConversationKv kv;
+                    std::string rerr;
+                    if (strata::core::conversation_kv_range_save(kv, mtp.kv_state(), g, page_start, page_end, false, rerr)) {
+                        std::string payload;
+                        for (strata::core::ConversationBuffer* b : {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled}) {
+                            b->visit(0, b->size(), [&](uint8_t* p, size_t n, size_t) { payload.append((const char*) p, n); return true; });
+                        }
+                        strata::core::kv_log::Record rec;
+                        rec.layer = (uint32_t) n_qsa;   // the draft layer's index: right after the main layers
+                        rec.page_idx = page_idx;
+                        rec.n_cells = (uint32_t) (page_end - page_start);
+                        rec.format = (uint16_t) kv.format;
+                        rec.len = (uint32_t) payload.size();
+                        rec.payload = std::move(payload);
+                        recs.push_back(std::move(rec));
+                    }
+                }
             }
             if (recs.empty()) return true;   // nothing new to write
             // the indexer row (layer marker) per page
@@ -16047,9 +16067,12 @@ int main(int argc, char** argv) {
             }
             // open the log (header) on the first flush of a dialog, then append.  The header is written once per
             // dialog (kvlog_opened); later flushes only append.  A changed cid (a new dialog) resets kvlog_opened,
-            // kvlog_last_cells and kvlog_path above, so two dialogs never share one file.
+            // kvlog_last_cells and kvlog_path above, so two dialogs never share one file.  The header carries the
+            // TOTAL layer count the log holds - the main QSA layers plus the draft (MTP) layer when present - so the
+            // replay reader assembles every layer the restore's validate expects (owned_qsa + draft).
+            const uint64_t n_log_layers = (uint64_t) n_qsa + (use_mtp && !mtp_first ? 1 : 0);
             if (!kvlog_opened) {
-                strata::core::kv_log::LogWriter w(kvlog_path, lid, (uint64_t) n_qsa, page_cells,
+                strata::core::kv_log::LogWriter w(kvlog_path, lid, n_log_layers, page_cells,
                                                   (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
                 if (!w.open(err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: the KV log could not open: %s\n", err.c_str());
@@ -16058,7 +16081,7 @@ int main(int argc, char** argv) {
                 kvlog_opened = true;
             }
             {
-                strata::core::kv_log::LogWriter w(kvlog_path, lid, (uint64_t) n_qsa, page_cells,
+                strata::core::kv_log::LogWriter w(kvlog_path, lid, n_log_layers, page_cells,
                                                   (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
                 if (!w.append(recs, err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: the KV log append failed: %s\n", err.c_str());
@@ -16076,9 +16099,22 @@ int main(int argc, char** argv) {
             // atomically; a failure here is not fatal (the log still holds the KV, the state is re-captured next).
             if (!checks.empty()) {
                 strata::core::SavedConversation meta;
+                // the runtime's geometry and layer range, so a restore refuses this state when the model or the
+                // session carve changed (the same bounds the session file carries); read them from the read limits
+                strata::core::SessionReadLimits ml;
+                std::string mlim_err;
+                strata::core::conversation_session_read_limits(ml, ss, g,
+                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr,
+                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), mlim_err);
+                if (ml.geometry) meta.geometry = *ml.geometry;
+                meta.layer_lo = ss.layer_lo;
+                meta.layer_hi = ss.layer_hi;
                 meta.live = checks.back();          // the deepest checkpoint is the live state
                 meta.live.imgs = checks.back().imgs;
-                for (size_t i = 0; i + 1 < checks.size(); ++i) meta.checkpoints.push_back(checks[i]);
+                // every checkpoint, deepest included - the park path captures the whole `checks` chain into the
+                // image, and the restore looks the resume point up IN the chain (a checkpoint whose ids reach
+                // `resume`); leaving the deepest out made that lookup come up empty
+                for (size_t i = 0; i < checks.size(); ++i) meta.checkpoints.push_back(checks[i]);
                 meta.kv.clear();                    // the KV stays in the log
                 const std::string mpath = spill.dir() / ("conv-" + std::to_string(cid) + ".kvmeta");
                 std::string merr;
@@ -21817,12 +21853,24 @@ int main(int argc, char** argv) {
                         geo.head_dim = g.head_dim;
                         geo.idx_dim = g.idx_key_dim;
                         geo.int8 = ss.qsa_states == nullptr || ss.qsa_states[0].kv_int8;
+                        geo.has_draft = use_mtp && !mtp_first;   // the log's last layer is the draft (no pooled)
                         strata::core::SessionReadLimits log_limits;
+                        std::string jerr0;
+                        // the runtime's geometry and layer range, so the join refuses a file of another model before
+                        // it allocates anything - the same bounds the session-file read carries
+                        strata::core::conversation_session_read_limits(log_limits, ss, g,
+                                use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr,
+                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), jerr0);
                         strata::core::SavedConversation joined;
                         std::string jerr;
                         if (strata::core::kv_log::kv_join(log_path, meta_path, *spill_id, geo, joined, jerr, log_limits)) {
+                            const int64_t log_tokens = (int64_t) joined.live.ids.size();
                             log_image = std::move(joined);
                             from_ssd = true;
+                            // resume is taken from `taken.tokens` when the incoming image is restored, so the log
+                            // restore must set it like the session-file SSD path does: the whole image is a restore
+                            // (SIZE_MAX index, not live, no SSD serial), resuming at every token it carries
+                            taken = strata::core::ConversationCache::Match{SIZE_MAX, log_tokens, false, 0};
                             std::fprintf(stderr, "strata serve: conversation cache: restored conv=%08llx from the KV log "
                                                  "(%zu tokens, %llu MiB)\n",
                                          (unsigned long long) key, log_image.live.ids.size(),

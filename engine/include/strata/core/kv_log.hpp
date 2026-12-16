@@ -328,11 +328,13 @@ struct KvGeometry {
     int64_t head_dim = 256;
     int64_t idx_dim = 128;
     bool int8 = true;          // INT8 KV (k_q/v_q int8 + fp16 scales); false: fp16 K/V (no scales)
+    bool has_draft = false;    // the log's last layer is the draft (MTP) layer, which has no indexer/pooled
 };
 
 // The five part sizes of one page (n_cells cells) of one layer, in ConversationKv order: k, v, k_scale,
-// v_scale, pooled.  Matches conversation_snapshot.cpp's layout() for the INT8 / fp16 formats.
-inline void page_part_sizes(const KvGeometry& geo, uint64_t n_cells, size_t parts[5]) {
+// v_scale, pooled.  Matches conversation_snapshot.cpp's layout() for the INT8 / fp16 formats.  `has_index` is
+// false for the draft (MTP) layer, which carries no indexer: its pooled part is empty.
+inline void page_part_sizes(const KvGeometry& geo, uint64_t n_cells, size_t parts[5], bool has_index = true) {
     const uint64_t per = geo.int8 ? (uint64_t) geo.head_dim : (uint64_t) geo.head_dim * 2;   // int8: 1 B/dim; fp16: 2
     parts[0] = n_cells * geo.n_head_kv * per;                       // k
     parts[1] = parts[0];                                            // v
@@ -343,7 +345,7 @@ inline void page_part_sizes(const KvGeometry& geo, uint64_t n_cells, size_t part
     parts[2] = geo.int8 ? n_cells * scale_bytes_per_cell : 0;       // k_scale (fp16)
     parts[3] = parts[2];                                            // v_scale
     const uint64_t pooled_rows = n_cells / 4 + (n_cells % 4 ? 1 : 0);   // one row per idx_block(4) cells
-    parts[4] = pooled_rows * geo.idx_dim * 4;                       // pooled (float32)
+    parts[4] = (has_index ? pooled_rows : 0) * geo.idx_dim * 4;         // pooled (float32); the draft layer has none
 }
 
 struct KvLogLoadState {
@@ -424,12 +426,20 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
         ConversationKv& kv = out.kv[layer];
         if (!layer_recs.empty()) kv.format = layer_recs.back()->format;
         kv.page_size = (int64_t) page_cells;
+        // the geometry fields conversation_kv_validate checks against layout(): heads, head_dim and idx_dim come
+        // from the model geometry; pooled_rows is filled after the pages are accumulated (the draft has none)
+        kv.heads = (int64_t) geo.n_head_kv;
+        kv.head_dim = (int64_t) geo.head_dim;
+        kv.idx_dim = (int64_t) geo.idx_dim;
         // the five part buffers, grown as pages are appended
         ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
         size_t part_off[5] = {0, 0, 0, 0, 0};
         for (const Record* rp : layer_recs) {
             size_t parts[5];
-            page_part_sizes(geo, rp->n_cells, parts);
+            // the draft (MTP) layer - the last one when the log carries one - has no indexer, so its pooled part
+            // is empty; every other layer carries the indexer's pooled rows
+            const bool has_index = !(geo.has_draft && layer == n_layers - 1);
+            page_part_sizes(geo, rp->n_cells, parts, has_index);
             size_t need = 0;
             for (int i = 0; i < 5; ++i) need += parts[i];
             if (rp->payload.size() < need) { error = "kv log: a page record's payload is short of its parts"; return false; }
@@ -447,6 +457,11 @@ inline bool kv_log_load_resume(const std::string& path, const SessionFileIdentit
             }
             kv.cells += rp->n_cells;
         }
+        // pooled_rows as the records carry them: one indexer row per completed page (4 cells), no spare row.  The
+        // restore's layout() counts upto/idx_block + 1 (the indexer's moving spare row); kv_join grows the buffer
+        // by that spare row when the live position needs one (a page-aligned live position is one row short).
+        const bool layer_indexed = !(geo.has_draft && layer == n_layers - 1);
+        kv.pooled_rows = (layer_indexed && kv.cells > 0) ? (int64_t)(kv.cells / page_cells) : 0;
     }
     out.live.ids.resize(st.replayed.tokens);   // the token count (the real ids come from the kvmeta side-car)
     return true;
@@ -559,8 +574,11 @@ inline bool kv_join(const std::string& log_path, const std::string& meta_path, c
     // join: the meta's running state + the log's KV
     out = std::move(meta);
     out.kv = std::move(kv_image.kv);
-    // the live ids: the kvmeta's (the real token ids), extended to the log's token count if the log is longer
-    if (st.replayed.tokens > out.live.ids.size()) out.live.ids.resize(st.replayed.tokens, 0);
+    // the live ids stay at the kvmeta's checkpoint position L: the checkpoint restore resumes at L (a checkpoint
+    // whose ids reach `resume`), and the KV validate's layout(L).cells equals the log's page-aligned cell count
+    // (ceil(L/4)*4 == P), so the cell-count check passes even though the log carries P >= L tokens.  Extending
+    // live.ids to P made resume = P, which matched no checkpoint (the checkpoints sit at chunk boundaries, not
+    // page boundaries) - the restore came up empty (c == nullptr).
     return true;
 }
 
