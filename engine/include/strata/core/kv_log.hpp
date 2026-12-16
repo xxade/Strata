@@ -516,44 +516,28 @@ uint64_t kvmeta_find(const std::filesystem::path& dir, uint64_t key, const std::
             serial = serial * 10 + (uint64_t)(stem[i] - '0');
         }
         if (!ok) continue;
-        // the cheap key: a kvmeta is adopted only if its file's serial matches the prompt's key OR we read it to
-        // check.  Since the writer names the file by the prompt's key (conv_short_id), the serial IS the key for
-        // the common case; a mismatch means the file was named differently, so we still read it (the token compare
-        // is the authority).  To keep the scan cheap, read only the files whose serial equals the key first, then
-        // any left (bounded by the folder's size).
+        // every kvmeta in the folder is a candidate: the writer's file name key (conv_short_id of the first
+        // checkpoint's tokens) need not equal the incoming prompt's key - the prompt grows between checkpoints,
+        // so its key changes while the file keeps the key it was named with.  The token compare is the authority.
         candidates.push_back({serial, it->path().string()});
     }
     std::fprintf(stderr, "kvmeta_find: scanned %s, %zu kvmeta candidates\n", dir.c_str(), candidates.size());
-    // pass 1: the files whose serial equals the prompt's key (the common case)
+    // read each candidate and compare its live ids with the prompt token for token (a prefix match); the longest
+    // prefix wins.  A read failure skips the file (the session-file load is the fallback).
     for (const auto& c : candidates) {
-        if (c.first != key) continue;
         SavedConversation meta;
         std::string merr;
-        if (!kvmeta_read(c.second, id, meta, merr)) continue;
-        // token-for-token: the prompt must start with the kvmeta's live ids (a prefix match)
+        if (!kvmeta_read(c.second, id, meta, merr)) {
+            std::fprintf(stderr, "kvmeta_find: read %s failed: %s\n", c.second.c_str(), merr.c_str());
+            continue;
+        }
         const auto& lids = meta.live.ids;
         if (lids.size() > prompt.size()) continue;
         bool prefix = true;
         for (size_t i = 0; i < lids.size(); ++i)
             if ((int64_t) lids[i] != (int64_t) prompt[i]) { prefix = false; break; }
-        if (!prefix) continue;
+        if (!prefix) { std::fprintf(stderr, "kvmeta_find: %s is not a prefix of the prompt (%zu ids)\n", c.second.c_str(), lids.size()); continue; }
         if ((int64_t) lids.size() > best_tokens) { best_tokens = (int64_t) lids.size(); best_serial = c.first; }
-    }
-    // pass 2: any other kvmeta (a collision or a differently-named file) - read and compare, bounded by the folder
-    if (best_serial == 0) {
-        for (const auto& c : candidates) {
-            if (c.first == key) continue;
-            SavedConversation meta;
-            std::string merr;
-            if (!kvmeta_read(c.second, id, meta, merr)) { std::fprintf(stderr, "kvmeta_find: read %s failed: %s\n", c.second.c_str(), merr.c_str()); continue; }
-            const auto& lids = meta.live.ids;
-            if (lids.size() > prompt.size()) continue;
-            bool prefix = true;
-            for (size_t i = 0; i < lids.size(); ++i)
-                if ((int64_t) lids[i] != (int64_t) prompt[i]) { prefix = false; break; }
-            if (!prefix) continue;
-            if ((int64_t) lids.size() > best_tokens) { best_tokens = (int64_t) lids.size(); best_serial = c.first; }
-        }
     }
     return best_serial;
 }
@@ -579,6 +563,27 @@ inline bool kv_join(const std::string& log_path, const std::string& meta_path, c
     // (ceil(L/4)*4 == P), so the cell-count check passes even though the log carries P >= L tokens.  Extending
     // live.ids to P made resume = P, which matched no checkpoint (the checkpoints sit at chunk boundaries, not
     // page boundaries) - the restore came up empty (c == nullptr).
+    //
+    // the indexer's moving spare row: layout(L).pooled = L/idx_block + 1, but the page records carry only the
+    // completed pages' rows (P/idx_block).  When L is page-aligned (L == P) those differ by exactly one row -
+    // layout() counts the spare the checkpoint restore reconstructs on a rewind - so the pooled buffer grows by it
+    // (zero-filled; the indexer re-derives it on the first generated token).  When L is not page-aligned
+    // (L < P, P = ceil(L/4)*4) the completed pages already cover L/4 + 1 rows and no spare is needed.
+    {
+        const int64_t page = 4;   // the log's page granule == idx_block
+        const int64_t L = (int64_t) out.live.ids.size();
+        for (size_t layer = 0; layer < out.kv.size(); ++layer) {
+            const bool layer_indexed = !(geo.has_draft && layer + 1 == out.kv.size());
+            if (!layer_indexed || L <= 0) continue;
+            const int64_t want_rows = L / page + 1;             // what layout(L).pooled counts
+            const int64_t have_rows = (int64_t) out.kv[layer].pooled_rows;   // the completed pages' rows
+            if (want_rows > have_rows) {
+                const size_t want = (size_t) want_rows * (size_t) geo.idx_dim * 4;
+                if (out.kv[layer].pooled.size() < want) out.kv[layer].pooled.resize(want);
+                out.kv[layer].pooled_rows = want_rows;
+            }
+        }
+    }
     return true;
 }
 
