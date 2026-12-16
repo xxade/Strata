@@ -650,6 +650,10 @@ private:
         }
         for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
             if (p.filename() == ".lock") continue;
+            // the append-only KV log's pair (conv-<serial>.kvlog + .kvmeta, docs/KV_LOG_FORMAT.md) lives beside the
+            // session files but is NOT an adopted entry: it is found by a token scan at restore (kvmeta_find), not by
+            // the tier's adoption, so it must survive a restart instead of being swept away here.
+            if (p.extension() == ".kvlog" || p.extension() == ".kvmeta") continue;
             uint64_t serial = 0;
             const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
                                 std::find(seen.begin(), seen.end(), serial) != seen.end();
