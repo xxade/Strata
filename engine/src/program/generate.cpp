@@ -21950,41 +21950,8 @@ int main(int argc, char** argv) {
                                                      "(%llu of %llu payload bytes already in RAM; the load continues from there)\n",
                                              (unsigned long long) conv_short_id(ids),
                                              (unsigned long long) resume_bytes, (unsigned long long) sp_bytes);
-                            // --conversation-restore-from-log: restore from the append-only KV log + kvmeta side-car
-                            // (the pair the KV stream writes during generation) when both exist; the session-file
-                            // load below is the fallback when the pair is absent or fails to join.
-                            bool restored_from_log = false;
-                            if (o.conversation_restore_from_log && spill_id) {
-                                const uint64_t log_cid = conv_short_id(ids);
-                                const std::string log_path = spill.dir() / ("conv-" + std::to_string(log_cid) + ".kvlog");
-                                const std::string meta_path = spill.dir() / ("conv-" + std::to_string(log_cid) + ".kvmeta");
-                                if (std::filesystem::exists(log_path) && std::filesystem::exists(meta_path)) {
-                                    strata::core::kv_log::KvGeometry geo;
-                                    geo.n_head_kv = g.n_head_kv;
-                                    geo.head_dim = g.head_dim;
-                                    geo.idx_dim = g.idx_key_dim;
-                                    geo.int8 = ss.qsa_states == nullptr || ss.qsa_states[0].kv_int8;
-                                    strata::core::SavedConversation joined;
-                                    std::string jerr;
-                                    if (strata::core::kv_log::kv_join(log_path, meta_path, *spill_id, geo, joined, jerr, limits)) {
-                                        image = std::move(joined);
-                                        from_ssd = true;
-                                        restored_from_log = true;
-                                        std::fprintf(stderr, "strata serve: conversation cache: restored conv=%08llx from the KV log "
-                                                             "(%zu tokens, %llu MiB) conv=%08llx\n",
-                                                     (unsigned long long) conv_short_id(ids), image.live.ids.size(),
-                                                     (unsigned long long) (image.bytes() >> 20), (unsigned long long) log_cid);
-                                    } else {
-                                        std::fprintf(stderr, "strata serve: conversation cache: the KV log join of conv=%08llx failed "
-                                                             "(%s); falling back to the session file\n",
-                                                     (unsigned long long) conv_short_id(ids), jerr.c_str());
-                                    }
-                                }
-                            }
-                            if (restored_from_log) {
-                                // (the pair is on the SSD tier; touched so the tier's LRU and a restart see it)
-                                if (spill.persistent()) spill.touch(sp.serial);
-                            } else {
+                            // (the log-restore is handled by the discovery block above; this branch is the session-file
+                            // fallback when no .kvlog/.kvmeta pair exists)
                             const auto outcome = conv_loader.load(sp_entry->file.string(), *spill_id, limits, image, why);
                             if (outcome == strata::core::ConversationLoader::Outcome::Loaded) {
                                 from_ssd = true;
@@ -22003,7 +21970,6 @@ int main(int argc, char** argv) {
                                              (unsigned long long) conv_short_id(ids), why.c_str());
                                 spill.drop_serial(sp.serial);
                             }
-                            }   // (the session-file fallback of the restore-from-log branch)
                         } else if (limits_refused) {
                             // (limits that cannot be formed for this runtime: the entry cannot be read here either,
                             // as in the legacy path - dropping it keeps the tier's LRU honest)

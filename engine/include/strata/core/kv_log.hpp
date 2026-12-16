@@ -16,7 +16,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <functional>
 #include <filesystem>
@@ -491,18 +493,28 @@ inline bool kvmeta_read(const std::string& path, const SessionFileIdentity& id, 
 }
 
 // Finds the dialog whose kvmeta carries `prompt` as a prefix, by scanning the spill folder's `<serial>.kvmeta`
-// files.  A cheap key (the FNV-1a hash of the prompt's first 64 token ids, the same key the engine logs as
-// conv=%08llx) rejects the vast majority without reading them; a candidate whose key matches is then read and its
-// live ids compared token for token, so a hash collision never restores the wrong dialog.  Returns the serial of
-// the best (longest prefix) match, 0 when none.  `prompt` is the request's token ids.
+// files.  The token compare is the authority: the writer's file name key (conv_short_id of the first checkpoint's
+// tokens) need not equal the incoming prompt's key - the prompt grows between checkpoints, so its key changes while
+// the file keeps the key it was named with.  Returns the serial of the best (longest prefix) match, 0 when none.
+// `prompt` is the request's token ids.  A RAM cache (serial -> live ids) avoids re-reading the 331 MiB kvmeta on
+// every request: the first read populates it, later requests hit the cache (the file's mtime+size guards staleness).
 template <class Token>
 uint64_t kvmeta_find(const std::filesystem::path& dir, uint64_t key, const std::vector<Token>& prompt,
                      const SessionFileIdentity& id, std::string& error) {
     namespace fs = std::filesystem;
+    // the RAM cache: serial -> (mtime, size, live ids).  A hit returns the cached ids without re-reading the file.
+    struct CacheEntry {
+        fs::file_time_type mtime;
+        uintmax_t size;
+        std::vector<int32_t> ids;
+    };
+    static std::unordered_map<uint64_t, CacheEntry> cache;
+    static std::mutex cache_mu;
+
     std::error_code ec;
     uint64_t best_serial = 0;
     int64_t best_tokens = 0;
-    std::vector<std::pair<uint64_t, std::string>> candidates;   // (serial, kvmeta path) whose key matches
+    std::vector<std::pair<uint64_t, std::string>> candidates;   // (serial, kvmeta path)
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
         if (it->path().extension() != ".kvmeta") continue;
@@ -516,27 +528,51 @@ uint64_t kvmeta_find(const std::filesystem::path& dir, uint64_t key, const std::
             serial = serial * 10 + (uint64_t)(stem[i] - '0');
         }
         if (!ok) continue;
-        // every kvmeta in the folder is a candidate: the writer's file name key (conv_short_id of the first
-        // checkpoint's tokens) need not equal the incoming prompt's key - the prompt grows between checkpoints,
-        // so its key changes while the file keeps the key it was named with.  The token compare is the authority.
         candidates.push_back({serial, it->path().string()});
     }
     std::fprintf(stderr, "kvmeta_find: scanned %s, %zu kvmeta candidates\n", dir.c_str(), candidates.size());
-    // read each candidate and compare its live ids with the prompt token for token (a prefix match); the longest
-    // prefix wins.  A read failure skips the file (the session-file load is the fallback).
+    // for each candidate: check the cache first (mtime+size guard), else read the file and populate the cache
     for (const auto& c : candidates) {
-        SavedConversation meta;
-        std::string merr;
-        if (!kvmeta_read(c.second, id, meta, merr)) {
-            std::fprintf(stderr, "kvmeta_find: read %s failed: %s\n", c.second.c_str(), merr.c_str());
-            continue;
+        std::vector<int32_t> lids;
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            auto hit = cache.find(c.first);
+            if (hit != cache.end()) {
+                // verify the file hasn't changed (mtime+size)
+                std::error_code mec;
+                auto mtime = fs::last_write_time(c.second, mec);
+                auto size = fs::file_size(c.second, mec);
+                if (!mec && mtime == hit->second.mtime && size == hit->second.size) {
+                    lids = hit->second.ids;   // cache hit
+                } else {
+                    cache.erase(hit);   // stale: re-read below
+                }
+            }
         }
-        const auto& lids = meta.live.ids;
+        if (lids.empty()) {
+            // cache miss: read the kvmeta (the full SavedConversation, but we only need live.ids)
+            SavedConversation meta;
+            std::string merr;
+            if (!kvmeta_read(c.second, id, meta, merr)) {
+                std::fprintf(stderr, "kvmeta_find: read %s failed: %s\n", c.second.c_str(), merr.c_str());
+                continue;
+            }
+            lids = meta.live.ids;
+            // populate the cache
+            std::error_code mec;
+            auto mtime = fs::last_write_time(c.second, mec);
+            auto size = fs::file_size(c.second, mec);
+            if (!mec) {
+                std::lock_guard<std::mutex> lk(cache_mu);
+                cache[c.first] = {mtime, size, lids};
+            }
+        }
+        // prefix compare: the prompt must start with the kvmeta's live ids
         if (lids.size() > prompt.size()) continue;
         bool prefix = true;
         for (size_t i = 0; i < lids.size(); ++i)
             if ((int64_t) lids[i] != (int64_t) prompt[i]) { prefix = false; break; }
-        if (!prefix) { std::fprintf(stderr, "kvmeta_find: %s is not a prefix of the prompt (%zu ids)\n", c.second.c_str(), lids.size()); continue; }
+        if (!prefix) continue;
         if ((int64_t) lids.size() > best_tokens) { best_tokens = (int64_t) lids.size(); best_serial = c.first; }
     }
     return best_serial;
