@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <filesystem>
+#include <cstdio>
 
 namespace strata::core {
 namespace kv_log {
@@ -334,8 +336,11 @@ inline void page_part_sizes(const KvGeometry& geo, uint64_t n_cells, size_t part
     const uint64_t per = geo.int8 ? (uint64_t) geo.head_dim : (uint64_t) geo.head_dim * 2;   // int8: 1 B/dim; fp16: 2
     parts[0] = n_cells * geo.n_head_kv * per;                       // k
     parts[1] = parts[0];                                            // v
-    const uint64_t scale_entries = geo.int8 ? (uint64_t) (geo.head_dim / 64) * 2 : 0;
-    parts[2] = geo.int8 ? n_cells * geo.n_head_kv * scale_entries * 2 : 0;   // k_scale (fp16)
+    // the scales: one fp16 scale per 64 dims per kv head - n_cells * n_head_kv * (head_dim/64) * 2 bytes.  This must
+    // match conversation_kv_range_save's stride_scale (n_head_kv * (head_dim/64) * 2 per cell); a mismatch there made
+    // the load expect 2x the scales that were written ("payload short of its parts").
+    const uint64_t scale_bytes_per_cell = geo.int8 ? (uint64_t) geo.n_head_kv * (geo.head_dim / 64) * 2 : 0;
+    parts[2] = geo.int8 ? n_cells * scale_bytes_per_cell : 0;       // k_scale (fp16)
     parts[3] = parts[2];                                            // v_scale
     const uint64_t pooled_rows = n_cells / 4 + (n_cells % 4 ? 1 : 0);   // one row per idx_block(4) cells
     parts[4] = pooled_rows * geo.idx_dim * 4;                       // pooled (float32)
