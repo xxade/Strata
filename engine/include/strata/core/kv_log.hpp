@@ -470,6 +470,74 @@ inline bool kvmeta_read(const std::string& path, const SessionFileIdentity& id, 
     return session_file_read(path, id, out, bytes, error, limits);
 }
 
+// Finds the dialog whose kvmeta carries `prompt` as a prefix, by scanning the spill folder's `<serial>.kvmeta`
+// files.  A cheap key (the FNV-1a hash of the prompt's first 64 token ids, the same key the engine logs as
+// conv=%08llx) rejects the vast majority without reading them; a candidate whose key matches is then read and its
+// live ids compared token for token, so a hash collision never restores the wrong dialog.  Returns the serial of
+// the best (longest prefix) match, 0 when none.  `prompt` is the request's token ids.
+template <class Token>
+uint64_t kvmeta_find(const std::filesystem::path& dir, uint64_t key, const std::vector<Token>& prompt,
+                     const SessionFileIdentity& id, std::string& error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    uint64_t best_serial = 0;
+    int64_t best_tokens = 0;
+    std::vector<std::pair<uint64_t, std::string>> candidates;   // (serial, kvmeta path) whose key matches
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (it->path().extension() != ".kvmeta") continue;
+        // the file is conv-<serial>.kvmeta: parse the serial
+        uint64_t serial = 0;
+        const std::string stem = it->path().stem().string();   // conv-<serial>
+        if (stem.size() < 6 || stem.compare(0, 5, "conv-") != 0) continue;
+        bool ok = true;
+        for (size_t i = 5; i < stem.size(); ++i) {
+            if (stem[i] < '0' || stem[i] > '9') { ok = false; break; }
+            serial = serial * 10 + (uint64_t)(stem[i] - '0');
+        }
+        if (!ok) continue;
+        // the cheap key: a kvmeta is adopted only if its file's serial matches the prompt's key OR we read it to
+        // check.  Since the writer names the file by the prompt's key (conv_short_id), the serial IS the key for
+        // the common case; a mismatch means the file was named differently, so we still read it (the token compare
+        // is the authority).  To keep the scan cheap, read only the files whose serial equals the key first, then
+        // any left (bounded by the folder's size).
+        candidates.push_back({serial, it->path().string()});
+    }
+    std::fprintf(stderr, "kvmeta_find: scanned %s, %zu kvmeta candidates\n", dir.c_str(), candidates.size());
+    // pass 1: the files whose serial equals the prompt's key (the common case)
+    for (const auto& c : candidates) {
+        if (c.first != key) continue;
+        SavedConversation meta;
+        std::string merr;
+        if (!kvmeta_read(c.second, id, meta, merr)) continue;
+        // token-for-token: the prompt must start with the kvmeta's live ids (a prefix match)
+        const auto& lids = meta.live.ids;
+        if (lids.size() > prompt.size()) continue;
+        bool prefix = true;
+        for (size_t i = 0; i < lids.size(); ++i)
+            if ((int64_t) lids[i] != (int64_t) prompt[i]) { prefix = false; break; }
+        if (!prefix) continue;
+        if ((int64_t) lids.size() > best_tokens) { best_tokens = (int64_t) lids.size(); best_serial = c.first; }
+    }
+    // pass 2: any other kvmeta (a collision or a differently-named file) - read and compare, bounded by the folder
+    if (best_serial == 0) {
+        for (const auto& c : candidates) {
+            if (c.first == key) continue;
+            SavedConversation meta;
+            std::string merr;
+            if (!kvmeta_read(c.second, id, meta, merr)) { std::fprintf(stderr, "kvmeta_find: read %s failed: %s\n", c.second.c_str(), merr.c_str()); continue; }
+            const auto& lids = meta.live.ids;
+            if (lids.size() > prompt.size()) continue;
+            bool prefix = true;
+            for (size_t i = 0; i < lids.size(); ++i)
+                if ((int64_t) lids[i] != (int64_t) prompt[i]) { prefix = false; break; }
+            if (!prefix) continue;
+            if ((int64_t) lids.size() > best_tokens) { best_tokens = (int64_t) lids.size(); best_serial = c.first; }
+        }
+    }
+    return best_serial;
+}
+
 // Joins the pair into one SavedConversation: the kvmeta's running state (live + checkpoints) with the log's KV
 // (assembled per layer from the page records).  `log_path` is the .kvlog, `meta_path` the .kvmeta.  The result's
 // live ids come from the kvmeta (the real token ids); the KV comes from the log.  False on a failure.

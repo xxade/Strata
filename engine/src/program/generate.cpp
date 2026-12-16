@@ -21797,6 +21797,44 @@ int main(int argc, char** argv) {
             const auto mem_soft = strata::core::sample_host_memory();
             const std::optional<uint64_t> avail_soft = mem_soft ? std::optional<uint64_t>(mem_soft->available) : std::nullopt;
             const uint64_t soft_reclaimed = spill_reclaim();   // what the writer finished meanwhile is on the SSD tier
+            // --conversation-restore-from-log: restore from the append-only KV log + kvmeta side-car, found by
+            // scanning the spill folder for a kvmeta whose live ids are a prefix of this prompt (a cheap key first,
+            // then a token-for-token compare - so a hash collision never restores the wrong dialog).  This runs
+            // BEFORE the session-file branch: a dialog streamed to the log has no session file, so the session
+            // branch's guard (a spilled entry) would never be reached for it.  The session-file load stays the
+            // fallback when no pair matches.
+            strata::core::SavedConversation log_image;
+            if (!from_ssd && o.conversation_restore_from_log && spill.enabled() && spill_id && stages.empty()) {
+                const uint64_t key = conv_short_id(ids);
+                std::string werr;
+                const uint64_t serial = strata::core::kv_log::kvmeta_find(spill.dir(), key, ids, *spill_id, werr);
+                if (serial != 0) {
+                    const std::string log_path = spill.dir() / ("conv-" + std::to_string(serial) + ".kvlog");
+                    const std::string meta_path = spill.dir() / ("conv-" + std::to_string(serial) + ".kvmeta");
+                    if (std::filesystem::exists(log_path) && std::filesystem::exists(meta_path)) {
+                        strata::core::kv_log::KvGeometry geo;
+                        geo.n_head_kv = g.n_head_kv;
+                        geo.head_dim = g.head_dim;
+                        geo.idx_dim = g.idx_key_dim;
+                        geo.int8 = ss.qsa_states == nullptr || ss.qsa_states[0].kv_int8;
+                        strata::core::SessionReadLimits log_limits;
+                        strata::core::SavedConversation joined;
+                        std::string jerr;
+                        if (strata::core::kv_log::kv_join(log_path, meta_path, *spill_id, geo, joined, jerr, log_limits)) {
+                            log_image = std::move(joined);
+                            from_ssd = true;
+                            std::fprintf(stderr, "strata serve: conversation cache: restored conv=%08llx from the KV log "
+                                                 "(%zu tokens, %llu MiB)\n",
+                                         (unsigned long long) key, log_image.live.ids.size(),
+                                         (unsigned long long) (log_image.bytes() >> 20));
+                        } else {
+                            std::fprintf(stderr, "strata serve: conversation cache: the KV log join of conv=%08llx failed (%s)\n",
+                                         (unsigned long long) key, jerr.c_str());
+                        }
+                    }
+                }
+            }
+            if (from_ssd && !log_image.kv.empty()) incoming.emplace(std::move(log_image));
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
