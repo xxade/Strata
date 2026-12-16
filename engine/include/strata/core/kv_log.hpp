@@ -16,8 +16,10 @@
 
 #include <cstdint>
 #include <cstring>
+#include <condition_variable>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <functional>
@@ -622,6 +624,113 @@ inline bool kv_join(const std::string& log_path, const std::string& meta_path, c
     }
     return true;
 }
+
+// ---- async writer: FIFO queue + worker thread, latest-wins ----
+// The serve thread hands off a flush (records + meta + cid) to the queue and returns immediately; the worker
+// writes to SSD in the background.  A new flush supersedes a pending one (latest-wins: the worker drops the
+// obsolete job).  wait_idle() blocks until the queue is empty (the last flush is on disk).
+struct AsyncFlush {
+    uint64_t cid;
+    std::string log_path;
+    std::string meta_path;
+    SessionFileIdentity id;
+    uint64_t n_layers;
+    uint64_t page_cells;
+    uint64_t format;
+    bool opened;                  // whether the log header was already written (false: open on first append)
+    std::vector<Record> recs;
+    bool has_meta;
+    SavedConversation meta;
+};
+
+class AsyncWriter {
+public:
+    AsyncWriter() : stopped_(false) { worker_ = std::thread(&AsyncWriter::run, this); }
+    ~AsyncWriter() { stop(); }
+
+    // hand off a flush; returns immediately.  A new flush supersedes a pending one (latest-wins).
+    void push(AsyncFlush job) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_ = std::move(job);
+        has_pending_ = true;
+        cv_.notify_one();
+    }
+
+    // block until the queue is empty and the worker is idle (the last flush is on disk)
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return !has_pending_; });
+    }
+
+    // stop the worker (joins the thread); any pending flush is dropped
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopped_ = true;
+            cv_.notify_one();
+        }
+        if (worker_.joinable()) worker_.join();
+    }
+
+    // stats
+    size_t pending_count() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return has_pending_ ? 1 : 0;
+    }
+
+private:
+    void run() {
+        while (true) {
+            AsyncFlush job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stopped_ || has_pending_; });
+                if (stopped_) return;
+                job = std::move(pending_);
+                has_pending_ = false;
+            }
+            // write the job (on the worker thread, not the serve thread)
+            write_job(job);
+        }
+    }
+
+    void write_job(const AsyncFlush& job) {
+        std::string err;
+        // open the log if needed
+        if (!job.opened) {
+            LogWriter w(job.log_path, job.id, job.n_layers, job.page_cells, job.format);
+            if (!w.open(err)) {
+                std::fprintf(stderr, "kv_log async: the log could not open: %s\n", err.c_str());
+                return;
+            }
+        }
+        // append the records
+        {
+            LogWriter w(job.log_path, job.id, job.n_layers, job.page_cells, job.format);
+            if (!w.append(job.recs, err)) {
+                std::fprintf(stderr, "kv_log async: the append failed: %s\n", err.c_str());
+                return;
+            }
+        }
+        size_t bytes = 0;
+        for (const auto& r : job.recs) bytes += 24 + r.payload.size();
+        std::fprintf(stderr, "kv_log async: appended %zu records (%zu KiB) to conv=%08llx\n",
+                     job.recs.size(), bytes >> 10, (unsigned long long) job.cid);
+        // write the meta if present
+        if (job.has_meta) {
+            if (!kvmeta_write(job.meta_path, job.meta, job.id, err)) {
+                std::fprintf(stderr, "kv_log async: the kvmeta could not write: %s\n", err.c_str());
+            }
+        }
+    }
+
+    std::thread worker_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    AsyncFlush pending_;
+    bool has_pending_ = false;
+    bool stopped_;
+};
 
 }  // namespace kv_log
 }  // namespace strata::core

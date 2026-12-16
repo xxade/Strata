@@ -15977,6 +15977,7 @@ int main(int argc, char** argv) {
         std::string kvlog_path;                       // conv-<serial>.kvlog (set on the first flush)
         bool kvlog_opened = false;                    // the header is written once per dialog (the first flush)
         uint64_t kvlog_cid = 0;                       // the dialog whose log these belong to (0: none yet)
+        strata::core::kv_log::AsyncWriter kvlog_async;   // the async writer: the serve thread hands off, the worker writes
         auto kvlog_flush = [&](int64_t L) -> bool {
             if (!spill.enabled() || L < 1 || !stages.empty()) return false;
             const int64_t cells = ((L + 3) / 4) * 4;   // whole cells (page_size 4)
@@ -16071,29 +16072,18 @@ int main(int argc, char** argv) {
             // TOTAL layer count the log holds - the main QSA layers plus the draft (MTP) layer when present - so the
             // replay reader assembles every layer the restore's validate expects (owned_qsa + draft).
             const uint64_t n_log_layers = (uint64_t) n_qsa + (use_mtp && !mtp_first ? 1 : 0);
-            if (!kvlog_opened) {
-                strata::core::kv_log::LogWriter w(kvlog_path, lid, n_log_layers, page_cells,
-                                                  (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
-                if (!w.open(err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: the KV log could not open: %s\n", err.c_str());
-                    return false;
-                }
-                kvlog_opened = true;
-            }
-            {
-                strata::core::kv_log::LogWriter w(kvlog_path, lid, n_log_layers, page_cells,
-                                                  (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]));
-                if (!w.append(recs, err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: the KV log append failed: %s\n", err.c_str());
-                    return false;
-                }
-            }
-            const int64_t delta_cells = cells - kvlog_last_cells;
-            kvlog_last_cells = cells;
-            size_t bytes = 0;
-            for (const auto& r : recs) bytes += 24 + r.payload.size();
-            std::fprintf(stderr, "strata serve: conversation cache: appended %lld cells (%zu KiB, %zu records) to the KV log conv=%08llx\n",
-                         (long long) delta_cells, bytes >> 10, recs.size(), (unsigned long long) cid);
+            // hand off to the async writer: the serve thread returns immediately, the worker writes to SSD in the
+            // background.  A new flush supersedes a pending one (latest-wins).
+            strata::core::kv_log::AsyncFlush job;
+            job.cid = cid;
+            job.log_path = kvlog_path;
+            job.meta_path = spill.dir() / ("conv-" + std::to_string(cid) + ".kvmeta");
+            job.id = lid;
+            job.n_layers = n_log_layers;
+            job.page_cells = (uint64_t) page_cells;
+            job.format = (uint64_t) strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_ord0]);
+            job.opened = kvlog_opened;
+            job.recs = std::move(recs);
             // the kvmeta side-car: the dialog's running state (live + checkpoints), the KV stays in the log.  Built
             // from the checkpoints already captured at this checkpoint (checks), meta-only (empty kv).  Written
             // atomically; a failure here is not fatal (the log still holds the KV, the state is re-captured next).
@@ -16116,14 +16106,21 @@ int main(int argc, char** argv) {
                 // `resume`); leaving the deepest out made that lookup come up empty
                 for (size_t i = 0; i < checks.size(); ++i) meta.checkpoints.push_back(checks[i]);
                 meta.kv.clear();                    // the KV stays in the log
-                const std::string mpath = spill.dir() / ("conv-" + std::to_string(cid) + ".kvmeta");
-                std::string merr;
-                if (strata::core::kv_log::kvmeta_write(mpath, meta, lid, merr)) {
-                    // (the state is on disk; a failure to write it is logged but not fatal)
-                } else {
-                    std::fprintf(stderr, "strata serve: conversation cache: the KV log's kvmeta could not write: %s\n", merr.c_str());
-                }
+                job.has_meta = true;
+                job.meta = std::move(meta);
+            } else {
+                job.has_meta = false;
             }
+            // count the bytes and records before the move (the serve thread's log line; the worker writes the same records)
+            const int64_t delta_cells = cells - kvlog_last_cells;
+            const size_t n_recs = job.recs.size();
+            size_t bytes = 0;
+            for (const auto& r : job.recs) bytes += 24 + r.payload.size();
+            kvlog_async.push(std::move(job));
+            kvlog_opened = true;   // the header is written on the first flush (the worker opens it if !opened)
+            kvlog_last_cells = cells;
+            std::fprintf(stderr, "strata serve: conversation cache: KV log flush conv=%08llx at %lld cells (%zu KiB, %zu records) - async\n",
+                         (unsigned long long) cid, (long long) cells, bytes >> 10, n_recs);
             return true;
         };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
@@ -26373,6 +26370,8 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            // wait for the async KV log writer to finish (the last flush is on disk before the next request)
+            kvlog_async.wait_idle();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
